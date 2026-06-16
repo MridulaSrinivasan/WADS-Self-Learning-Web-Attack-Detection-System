@@ -1,0 +1,87 @@
+"""Main FastAPI application."""
+
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+
+from .api.routes import health, proxy
+from .core.config import get_settings
+from .db import init_db, close_db
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Application lifecycle management."""
+    # Startup
+    print("🚀 Starting Web Attack Detection System...")
+    await init_db()
+    print("✅ Database connected")
+    yield
+    # Shutdown
+    print("🛑 Shutting down...")
+    await close_db()
+    print("✅ Database closed")
+
+
+def create_app() -> FastAPI:
+    """Create and configure FastAPI application."""
+    settings = get_settings()
+
+    app = FastAPI(
+        title=settings.app_name,
+        version=settings.app_version,
+        debug=settings.app_debug,
+        lifespan=lifespan,
+    )
+
+    # CORS middleware
+    cors_origins_list = (
+        settings.cors_origins.split(",")
+        if isinstance(settings.cors_origins, str)
+        else settings.cors_origins
+    )
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=cors_origins_list,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    # Include routers
+    app.include_router(
+        health.router,
+        prefix=f"/api/{settings.api_version}",
+    )
+    app.include_router(
+        proxy.router,
+        prefix="/api",
+    )
+
+    # Root endpoint
+    @app.get("/")
+    async def root():
+        return {
+            "application": settings.app_name,
+            "version": settings.app_version,
+            "docs": "/docs",
+            "status": "running",
+        }
+
+    return app
+
+
+app = create_app()
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    settings = get_settings()
+    uvicorn.run(
+        "app.main:app",
+        host="0.0.0.0",
+        port=8000,
+        reload=settings.app_debug,
+    )

@@ -1,0 +1,427 @@
+"""Tests for reverse proxy functionality."""
+
+import pytest
+from unittest.mock import AsyncMock, patch, MagicMock
+import httpx
+
+from app.core.config import Settings
+from app.core.fingerprinting import FingerprintService
+from app.core.redaction import redact_dict, redact_headers
+from app.proxy.handler import ProxyHandler
+
+
+@pytest.fixture
+def fingerprint_service():
+    """Create fingerprint service."""
+    return FingerprintService("test-secret-key")
+
+
+@pytest.fixture
+def settings():
+    """Create test settings."""
+    return Settings(
+        database_url="sqlite+aiosqlite:///:memory:",
+        redis_url="redis://localhost:6379/0",
+        secret_key="test-secret",
+        proxy_upstream_url="http://test-upstream:8000",
+        proxy_timeout_seconds=10,
+    )
+
+
+class TestRedaction:
+    """Test sensitive data redaction."""
+
+    def test_redact_password_in_dict(self):
+        """Test redacting password from dict."""
+        data = {"username": "admin", "password": "secret123"}
+        redacted = redact_dict(data)
+        assert redacted["username"] == "admin"
+        assert redacted["password"] == "[REDACTED]"
+
+    def test_redact_token_in_dict(self):
+        """Test redacting token from dict."""
+        data = {"user_id": "123", "access_token": "abc123def456"}
+        redacted = redact_dict(data)
+        assert redacted["user_id"] == "123"
+        assert redacted["access_token"] == "[REDACTED]"
+
+    def test_redact_nested_dict(self):
+        """Test redacting nested dictionary."""
+        data = {
+            "user": {
+                "id": "123",
+                "password": "secret",
+                "credentials": {"api_key": "xyz"},
+            }
+        }
+        redacted = redact_dict(data)
+        assert redacted["user"]["id"] == "123"
+        assert redacted["user"]["password"] == "[REDACTED]"
+        assert redacted["user"]["credentials"]["api_key"] == "[REDACTED]"
+
+    def test_redact_list(self):
+        """Test redacting items in list."""
+        data = {
+            "items": [
+                {"id": 1, "password": "secret1"},
+                {"id": 2, "password": "secret2"},
+            ]
+        }
+        redacted = redact_dict(data)
+        assert redacted["items"][0]["id"] == 1
+        assert redacted["items"][0]["password"] == "[REDACTED]"
+        assert redacted["items"][1]["password"] == "[REDACTED]"
+
+    def test_redact_headers(self):
+        """Test redacting sensitive headers."""
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": "Bearer token123",
+            "Cookie": "session=abc123",
+        }
+        redacted = redact_headers(headers)
+        assert redacted["Content-Type"] == "application/json"
+        assert redacted["Authorization"] == "[REDACTED]"
+        assert redacted["Cookie"] == "[REDACTED]"
+
+    def test_redact_case_insensitive(self):
+        """Test redacting with case-insensitive keys."""
+        data = {
+            "PASSWORD": "secret",
+            "Password": "secret2",
+            "api_Key": "key123",
+        }
+        redacted = redact_dict(data)
+        assert redacted["PASSWORD"] == "[REDACTED]"
+        assert redacted["Password"] == "[REDACTED]"
+        assert redacted["api_Key"] == "[REDACTED]"
+
+
+class TestFingerprinting:
+    """Test fingerprint service."""
+
+    def test_fingerprint_ip(self, fingerprint_service):
+        """Test IP fingerprinting."""
+        fp1 = fingerprint_service.fingerprint_ip("192.168.1.1")
+        fp2 = fingerprint_service.fingerprint_ip("192.168.1.1")
+        fp3 = fingerprint_service.fingerprint_ip("192.168.1.2")
+
+        assert fp1 == fp2
+        assert fp1 != fp3
+        assert len(fp1) == 64  # SHA256 hex
+
+    def test_fingerprint_user_agent(self, fingerprint_service):
+        """Test user agent fingerprinting."""
+        ua1 = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
+        ua2 = "Mozilla/5.0 (X11; Linux x86_64)"
+
+        fp1 = fingerprint_service.fingerprint_user_agent(ua1)
+        fp2 = fingerprint_service.fingerprint_user_agent(ua2)
+
+        assert fp1 != fp2
+        assert len(fp1) == 64
+
+    def test_fingerprint_body(self, fingerprint_service):
+        """Test body fingerprinting."""
+        body1 = '{"key": "value"}'
+        body2 = '{"key": "different"}'
+
+        fp1 = fingerprint_service.fingerprint_body(body1)
+        fp2 = fingerprint_service.fingerprint_body(body2)
+
+        assert fp1 != fp2
+
+    def test_fingerprint_stability_across_processes(self, fingerprint_service):
+        """Test fingerprint stability."""
+        data = "test-data"
+        fp1 = fingerprint_service.fingerprint(data)
+        fp2 = fingerprint_service.fingerprint(data)
+
+        assert fp1 == fp2
+
+    def test_fingerprint_null_value(self, fingerprint_service):
+        """Test fingerprinting None values."""
+        fp_none = fingerprint_service.fingerprint(None)
+        fp_string_null = fingerprint_service.fingerprint("null")
+
+        assert fp_none == fp_string_null
+
+
+class TestProxyHandler:
+    """Test reverse proxy handler."""
+
+    @pytest.mark.asyncio
+    async def test_safe_headers_extraction(self, settings):
+        """Test hop-by-hop header removal."""
+        async_session = AsyncMock()
+        handler = ProxyHandler(settings, async_session)
+
+        headers = {
+            "Content-Type": "application/json",
+            "Connection": "keep-alive",
+            "Keep-Alive": "timeout=5",
+            "Host": "upstream.com",
+            "User-Agent": "Test",
+        }
+
+        safe_headers = handler._get_safe_headers(headers)
+
+        assert "Content-Type" in safe_headers
+        assert "User-Agent" in safe_headers
+        assert "Connection" not in safe_headers
+        assert "Keep-Alive" not in safe_headers
+        assert "Host" not in safe_headers
+
+    def test_query_param_extraction(self, settings):
+        """Test query parameter extraction."""
+        async_session = AsyncMock()
+        handler = ProxyHandler(settings, async_session)
+
+        path = "/api/test?key1=value1&key2=value2"
+        params = handler._extract_query_params(path)
+
+        assert params["key1"] == "value1"
+        assert params["key2"] == "value2"
+
+    @pytest.mark.asyncio
+    async def test_forward_request_success(self, settings):
+        """Test successful request forwarding."""
+        async_session = AsyncMock()
+        handler = ProxyHandler(settings, async_session)
+
+        with patch("httpx.AsyncClient.request") as mock_request:
+            mock_response = MagicMock()
+            mock_response.status_code = 200
+            mock_response.content = b'{"status": "ok"}'
+            mock_response.headers = {"Content-Type": "application/json"}
+            mock_request.return_value = mock_response
+
+            status, body, response_headers = await handler._forward_request(
+                "GET", "/api/test", {}, None
+            )
+
+            assert status == 200
+            assert body == b'{"status": "ok"}'
+
+    @pytest.mark.asyncio
+    async def test_forward_request_timeout(self, settings):
+        """Test request forwarding with timeout."""
+        async_session = AsyncMock()
+        handler = ProxyHandler(settings, async_session)
+
+        with patch("httpx.AsyncClient.request") as mock_request:
+            mock_request.side_effect = httpx.TimeoutException("Timeout")
+
+            with pytest.raises(httpx.TimeoutException):
+                await handler._forward_request("GET", "/api/test", {}, None)
+
+    @pytest.mark.asyncio
+    async def test_forward_request_connection_error(self, settings):
+        """Test request forwarding with connection error."""
+        async_session = AsyncMock()
+        handler = ProxyHandler(settings, async_session)
+
+        with patch("httpx.AsyncClient.request") as mock_request:
+            mock_request.side_effect = httpx.ConnectError("Connection failed")
+
+            with pytest.raises(httpx.ConnectError):
+                await handler._forward_request("GET", "/api/test", {}, None)
+
+    @pytest.mark.asyncio
+    async def test_proxy_request_persistence(self, settings):
+        """Test request and response persistence."""
+        async_session = AsyncMock()
+        handler = ProxyHandler(settings, async_session)
+
+        with patch.object(handler, "_forward_request") as mock_forward:
+            mock_forward.return_value = (200, b"response", {"Content-Type": "text/html"})
+
+            status, body, headers, metadata = await handler.proxy_request(
+                method="GET",
+                path="/api/test",
+                headers={"User-Agent": "Test"},
+                body=None,
+                client_ip="192.168.1.1",
+                user_agent="Test",
+            )
+
+            assert status == 200
+            assert body == b"response"
+            assert async_session.add.call_count >= 2  # Request + Response
+            assert async_session.commit.called
+
+    @pytest.mark.asyncio
+    async def test_proxy_request_handles_errors_gracefully(self, settings):
+        """Test proxy handles persistence errors gracefully."""
+        async_session = AsyncMock()
+        async_session.commit.side_effect = Exception("DB Error")
+        handler = ProxyHandler(settings, async_session)
+
+        with patch.object(handler, "_forward_request") as mock_forward:
+            mock_forward.return_value = (200, b"response", {})
+
+            status, body, headers, metadata = await handler.proxy_request(
+                method="GET",
+                path="/api/test",
+                headers={},
+                body=None,
+                client_ip="192.168.1.1",
+                user_agent="Test",
+            )
+
+            # Should still return response even if persistence fails
+            assert status == 200
+            assert async_session.rollback.called
+
+    @pytest.mark.asyncio
+    async def test_proxy_status_codes(self, settings):
+        """Test proxy returns correct status codes."""
+        async_session = AsyncMock()
+        handler = ProxyHandler(settings, async_session)
+
+        with patch.object(handler, "_forward_request") as mock_forward:
+            test_cases = [200, 201, 301, 400, 403, 404, 500]
+
+            for expected_status in test_cases:
+                mock_forward.return_value = (
+                    expected_status,
+                    b"response",
+                    {},
+                )
+
+                status, body, headers, _ = await handler.proxy_request(
+                    "GET",
+                    "/api/test",
+                    {},
+                    None,
+                    "192.168.1.1",
+                    "Test",
+                )
+
+                assert status == expected_status
+
+    @pytest.mark.asyncio
+    async def test_session_fingerprint_derivation(self, settings):
+        """Test session fingerprint derivation."""
+        async_session = AsyncMock()
+        handler = ProxyHandler(settings, async_session)
+
+        ip_fp = handler.fingerprint_service.fingerprint_ip("192.168.1.1")
+        ua_fp = handler.fingerprint_service.fingerprint_user_agent("Firefox")
+
+        session_fp1 = handler._derive_session_fingerprint(ip_fp, ua_fp)
+        session_fp2 = handler._derive_session_fingerprint(ip_fp, ua_fp)
+
+        assert session_fp1 == session_fp2
+        assert len(session_fp1) == 64
+
+
+class TestProxyRequestMetadata:
+    """Test proxy request metadata capture."""
+
+    @pytest.mark.asyncio
+    async def test_metadata_includes_query_params(self, settings):
+        """Test metadata includes query parameters."""
+        async_session = AsyncMock()
+        handler = ProxyHandler(settings, async_session)
+
+        with patch.object(handler, "_forward_request") as mock_forward:
+            mock_forward.return_value = (200, b"", {})
+
+            _, _, _, metadata = await handler.proxy_request(
+                "GET",
+                "/api/test?key=value&secret=hidden",
+                {},
+                None,
+                "192.168.1.1",
+                "Test",
+            )
+
+            assert "query_params" in metadata
+            assert metadata["query_params"]["key"] == "value"
+
+    @pytest.mark.asyncio
+    async def test_metadata_includes_request_headers(self, settings):
+        """Test metadata includes request headers."""
+        async_session = AsyncMock()
+        handler = ProxyHandler(settings, async_session)
+
+        with patch.object(handler, "_forward_request") as mock_forward:
+            mock_forward.return_value = (200, b"", {})
+
+            headers = {"Content-Type": "application/json", "User-Agent": "Test"}
+            _, _, _, metadata = await handler.proxy_request(
+                "POST",
+                "/api/test",
+                headers,
+                b"{}",
+                "192.168.1.1",
+                "Test",
+            )
+
+            assert "request_headers" in metadata
+
+    @pytest.mark.asyncio
+    async def test_metadata_processing_duration(self, settings):
+        """Test metadata includes processing duration."""
+        async_session = AsyncMock()
+        handler = ProxyHandler(settings, async_session)
+
+        with patch.object(handler, "_forward_request") as mock_forward:
+            mock_forward.return_value = (200, b"", {})
+
+            _, _, _, metadata = await handler.proxy_request(
+                "GET",
+                "/api/test",
+                {},
+                None,
+                "192.168.1.1",
+                "Test",
+            )
+
+            assert "processing_duration_ms" in metadata
+            assert metadata["processing_duration_ms"] >= 0
+
+
+class TestProxyErrorHandling:
+    """Test proxy error handling."""
+
+    @pytest.mark.asyncio
+    async def test_proxy_timeout_returns_504(self, settings):
+        """Test proxy returns 504 on timeout."""
+        async_session = AsyncMock()
+        handler = ProxyHandler(settings, async_session)
+
+        with patch.object(handler, "_forward_request") as mock_forward:
+            mock_forward.side_effect = httpx.TimeoutException("Timeout")
+
+            status, _, _, _ = await handler.proxy_request(
+                "GET",
+                "/api/test",
+                {},
+                None,
+                "192.168.1.1",
+                "Test",
+            )
+
+            assert status == 504
+
+    @pytest.mark.asyncio
+    async def test_proxy_connection_error_returns_502(self, settings):
+        """Test proxy returns 502 on connection error."""
+        async_session = AsyncMock()
+        handler = ProxyHandler(settings, async_session)
+
+        with patch.object(handler, "_forward_request") as mock_forward:
+            mock_forward.side_effect = httpx.ConnectError("Connection failed")
+
+            status, _, _, _ = await handler.proxy_request(
+                "GET",
+                "/api/test",
+                {},
+                None,
+                "192.168.1.1",
+                "Test",
+            )
+
+            assert status == 502

@@ -1,0 +1,49 @@
+﻿# Secrets and environment files
+.env
+.env.*
+!.env.example
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Node / React
+node_modules/
+frontend/node_modules/
+frontend/dist/
+dist/
+build/
+
+# Logs and temporary files
+logs/
+backend/logs/
+*.log
+*.tmp
+
+# Local databases
+*.db
+*.sqlite
+*.sqlite3
+
+# ML datasets and generated models
+datasets/raw/
+datasets/processed/
+models/
+*.joblib
+*.pkl
+*.onnx
+
+# Editor and operating-system files
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Backup files
+*.broken

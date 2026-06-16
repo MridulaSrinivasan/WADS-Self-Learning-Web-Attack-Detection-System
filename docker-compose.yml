@@ -1,0 +1,112 @@
+
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: wads-postgres
+    environment:
+      POSTGRES_USER: wads_user
+      POSTGRES_PASSWORD: wads_password
+      POSTGRES_DB: wads_db
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U wads_user"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - wads-network
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    container_name: wads-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - wads-network
+    restart: unless-stopped
+
+  juice-shop:
+    image: bkimminich/juice-shop:latest
+    container_name: wads-juice-shop
+    ports:
+      - "3000:3000"
+    networks:
+      - wads-network
+    restart: unless-stopped
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: wads-backend
+    environment:
+      DATABASE_URL: postgresql+asyncpg://wads_user:wads_password@postgres:5432/wads_db
+      REDIS_URL: redis://redis:6379/0
+      APP_DEBUG: "false"
+      APP_LOG_LEVEL: INFO
+      SECRET_KEY: change-me-in-production-12345678901234567890
+      CORS_ORIGINS: http://localhost:5173,http://localhost:3000
+      PROTECTED_TARGET_URL: http://juice-shop:3000
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      juice-shop:
+        condition: service_started
+    volumes:
+      - ./backend:/app
+      - backend_logs:/app/logs
+    networks:
+      - wads-network
+    restart: unless-stopped
+    command: python -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; response = urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=5); raise SystemExit(0 if response.status == 200 else 1)"
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 20s
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: wads-frontend
+    ports:
+      - "5173:5173"
+    environment:
+      VITE_API_URL: http://localhost:8000
+    depends_on:
+      - backend
+    volumes:
+      - ./frontend/src:/app/src
+    networks:
+      - wads-network
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+  redis_data:
+  backend_logs:
+
+networks:
+  wads-network:
+    driver: bridge
