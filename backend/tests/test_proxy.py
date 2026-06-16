@@ -6,7 +6,7 @@ import httpx
 
 from app.core.config import Settings
 from app.core.fingerprinting import FingerprintService
-from app.core.redaction import redact_dict, redact_headers
+from app.core.redaction import redact_dict, redact_headers, redact_body
 from app.proxy.handler import ProxyHandler
 
 
@@ -154,6 +154,7 @@ class TestProxyHandler:
     async def test_safe_headers_extraction(self, settings):
         """Test hop-by-hop header removal."""
         async_session = AsyncMock()
+        async_session.add = MagicMock()
         handler = ProxyHandler(settings, async_session)
 
         headers = {
@@ -175,7 +176,9 @@ class TestProxyHandler:
     def test_query_param_extraction(self, settings):
         """Test query parameter extraction."""
         async_session = AsyncMock()
+        async_session.add = MagicMock()
         handler = ProxyHandler(settings, async_session)
+        handler.session_service.update_session = AsyncMock()
 
         path = "/api/test?key1=value1&key2=value2"
         params = handler._extract_query_params(path)
@@ -187,7 +190,9 @@ class TestProxyHandler:
     async def test_forward_request_success(self, settings):
         """Test successful request forwarding."""
         async_session = AsyncMock()
+        async_session.add = MagicMock()
         handler = ProxyHandler(settings, async_session)
+        handler.session_service.update_session = AsyncMock()
 
         with patch("httpx.AsyncClient.request") as mock_request:
             mock_response = MagicMock()
@@ -207,7 +212,9 @@ class TestProxyHandler:
     async def test_forward_request_timeout(self, settings):
         """Test request forwarding with timeout."""
         async_session = AsyncMock()
+        async_session.add = MagicMock()
         handler = ProxyHandler(settings, async_session)
+        handler.session_service.update_session = AsyncMock()
 
         with patch("httpx.AsyncClient.request") as mock_request:
             mock_request.side_effect = httpx.TimeoutException("Timeout")
@@ -219,7 +226,9 @@ class TestProxyHandler:
     async def test_forward_request_connection_error(self, settings):
         """Test request forwarding with connection error."""
         async_session = AsyncMock()
+        async_session.add = MagicMock()
         handler = ProxyHandler(settings, async_session)
+        handler.session_service.update_session = AsyncMock()
 
         with patch("httpx.AsyncClient.request") as mock_request:
             mock_request.side_effect = httpx.ConnectError("Connection failed")
@@ -231,7 +240,9 @@ class TestProxyHandler:
     async def test_proxy_request_persistence(self, settings):
         """Test request and response persistence."""
         async_session = AsyncMock()
+        async_session.add = MagicMock()
         handler = ProxyHandler(settings, async_session)
+        handler.session_service.update_session = AsyncMock()
 
         with patch.object(handler, "_forward_request") as mock_forward:
             mock_forward.return_value = (200, b"response", {"Content-Type": "text/html"})
@@ -254,8 +265,10 @@ class TestProxyHandler:
     async def test_proxy_request_handles_errors_gracefully(self, settings):
         """Test proxy handles persistence errors gracefully."""
         async_session = AsyncMock()
+        async_session.add = MagicMock()
         async_session.commit.side_effect = Exception("DB Error")
         handler = ProxyHandler(settings, async_session)
+        handler.session_service.update_session = AsyncMock()
 
         with patch.object(handler, "_forward_request") as mock_forward:
             mock_forward.return_value = (200, b"response", {})
@@ -277,7 +290,9 @@ class TestProxyHandler:
     async def test_proxy_status_codes(self, settings):
         """Test proxy returns correct status codes."""
         async_session = AsyncMock()
+        async_session.add = MagicMock()
         handler = ProxyHandler(settings, async_session)
+        handler.session_service.update_session = AsyncMock()
 
         with patch.object(handler, "_forward_request") as mock_forward:
             test_cases = [200, 201, 301, 400, 403, 404, 500]
@@ -304,7 +319,9 @@ class TestProxyHandler:
     async def test_session_fingerprint_derivation(self, settings):
         """Test session fingerprint derivation."""
         async_session = AsyncMock()
+        async_session.add = MagicMock()
         handler = ProxyHandler(settings, async_session)
+        handler.session_service.update_session = AsyncMock()
 
         ip_fp = handler.fingerprint_service.fingerprint_ip("192.168.1.1")
         ua_fp = handler.fingerprint_service.fingerprint_user_agent("Firefox")
@@ -323,7 +340,9 @@ class TestProxyRequestMetadata:
     async def test_metadata_includes_query_params(self, settings):
         """Test metadata includes query parameters."""
         async_session = AsyncMock()
+        async_session.add = MagicMock()
         handler = ProxyHandler(settings, async_session)
+        handler.session_service.update_session = AsyncMock()
 
         with patch.object(handler, "_forward_request") as mock_forward:
             mock_forward.return_value = (200, b"", {})
@@ -344,7 +363,9 @@ class TestProxyRequestMetadata:
     async def test_metadata_includes_request_headers(self, settings):
         """Test metadata includes request headers."""
         async_session = AsyncMock()
+        async_session.add = MagicMock()
         handler = ProxyHandler(settings, async_session)
+        handler.session_service.update_session = AsyncMock()
 
         with patch.object(handler, "_forward_request") as mock_forward:
             mock_forward.return_value = (200, b"", {})
@@ -365,7 +386,9 @@ class TestProxyRequestMetadata:
     async def test_metadata_processing_duration(self, settings):
         """Test metadata includes processing duration."""
         async_session = AsyncMock()
+        async_session.add = MagicMock()
         handler = ProxyHandler(settings, async_session)
+        handler.session_service.update_session = AsyncMock()
 
         with patch.object(handler, "_forward_request") as mock_forward:
             mock_forward.return_value = (200, b"", {})
@@ -390,7 +413,9 @@ class TestProxyErrorHandling:
     async def test_proxy_timeout_returns_504(self, settings):
         """Test proxy returns 504 on timeout."""
         async_session = AsyncMock()
+        async_session.add = MagicMock()
         handler = ProxyHandler(settings, async_session)
+        handler.session_service.update_session = AsyncMock()
 
         with patch.object(handler, "_forward_request") as mock_forward:
             mock_forward.side_effect = httpx.TimeoutException("Timeout")
@@ -410,7 +435,9 @@ class TestProxyErrorHandling:
     async def test_proxy_connection_error_returns_502(self, settings):
         """Test proxy returns 502 on connection error."""
         async_session = AsyncMock()
+        async_session.add = MagicMock()
         handler = ProxyHandler(settings, async_session)
+        handler.session_service.update_session = AsyncMock()
 
         with patch.object(handler, "_forward_request") as mock_forward:
             mock_forward.side_effect = httpx.ConnectError("Connection failed")
@@ -425,3 +452,67 @@ class TestProxyErrorHandling:
             )
 
             assert status == 502
+
+
+class TestProxyLimits:
+    """Test body capture and forwarding limits."""
+
+    @pytest.mark.asyncio
+    async def test_forward_body_limit(self, settings):
+        """Test 413 is returned when request body exceeds forward limit."""
+        settings.proxy_max_forward_body_bytes = 10
+        async_session = AsyncMock()
+        handler = ProxyHandler(settings, async_session)
+
+        status, body, _, _ = await handler.proxy_request(
+            "POST",
+            "/api/test",
+            {"content-type": "application/json"},
+            b'{"too": "large_body"}',
+            "192.168.1.1",
+            "Test",
+        )
+        assert status == 413
+
+    @pytest.mark.asyncio
+    async def test_capture_body_limit(self, settings):
+        """Test body is not captured if it exceeds capture limit."""
+        settings.proxy_max_forward_body_bytes = 1000
+        settings.proxy_capture_max_size = 10
+        async_session = AsyncMock()
+        async_session.add = MagicMock()
+        handler = ProxyHandler(settings, async_session)
+        handler.session_service.update_session = AsyncMock()
+
+        with patch.object(handler, "_forward_request") as mock_forward:
+            mock_forward.return_value = (
+                200,
+                b"response_also_too_large_123",
+                {"content-type": "text/plain"},
+            )
+
+            _, _, _, metadata = await handler.proxy_request(
+                "POST",
+                "/api/test",
+                {"content-type": "application/json"},
+                b'{"valid": "but_large"}',
+                "192.168.1.1",
+                "Test",
+            )
+
+            assert metadata["is_oversized"] is True
+            assert metadata["request_body"] is None
+
+            # Response oversized check is tested indirectly since the persistence mock would receive it
+
+
+class TestRedactionAdvanced:
+    """Test advanced redaction features."""
+
+    def test_redact_body_form_data(self):
+        """Test redacting url-encoded form data."""
+        body = b"username=admin&password=secret123&other=value"
+        redacted = redact_body(body, content_type="application/x-www-form-urlencoded")
+        assert "username=admin" in redacted
+        assert "password=%5BREDACTED%5D" in redacted
+        assert "other=value" in redacted

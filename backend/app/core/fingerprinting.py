@@ -2,8 +2,7 @@
 
 import hashlib
 import hmac
-import json
-from typing import Optional
+from typing import Optional, Union
 
 
 class FingerprintService:
@@ -13,12 +12,12 @@ class FingerprintService:
         """Initialize with a secret key."""
         self.secret = secret.encode() if isinstance(secret, str) else secret
 
-    def fingerprint(self, data: Optional[str]) -> str:
+    def fingerprint(self, data: Union[str, bytes, None]) -> str:
         """Create a stable HMAC-SHA256 fingerprint.
-        
+
         Args:
-            data: String or None to fingerprint.
-            
+            data: String, bytes, or None to fingerprint.
+
         Returns:
             Lowercase hexadecimal digest (64 characters).
         """
@@ -37,7 +36,7 @@ class FingerprintService:
         """Create a fingerprint for a user agent."""
         return self.fingerprint(user_agent)
 
-    def fingerprint_body(self, body: Optional[str]) -> str:
+    def fingerprint_body(self, body: Union[str, bytes, None]) -> str:
         """Create a fingerprint for request/response body."""
         return self.fingerprint(body)
 
@@ -53,18 +52,18 @@ class FingerprintService:
         authorization_token: Optional[str] = None,
     ) -> tuple[str, str]:
         """Derive a session fingerprint using strongest available signal.
-        
+
         Priority:
         1. Session cookie (if provided)
         2. Authorization token (if provided)
         3. IP fingerprint + User-Agent fingerprint (fallback)
-        
+
         Args:
             ip_fingerprint: Fingerprint of source IP.
             user_agent_fingerprint: Fingerprint of user agent.
             session_cookie: Raw session cookie value (will be hashed).
             authorization_token: Raw authorization token (will be hashed).
-            
+
         Returns:
             Tuple of (session_fingerprint, signal_type) where signal_type is one of:
             "cookie", "authorization", or "ip_agent".

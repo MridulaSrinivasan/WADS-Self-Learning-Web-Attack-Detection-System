@@ -34,6 +34,7 @@ class Settings(BaseSettings):
     proxy_timeout_seconds: int = Field(default=30)
     proxy_max_forward_body_bytes: int = Field(default=10485760)
     proxy_capture_max_size: int = Field(default=1048576)
+    proxy_persistence_fail_open: bool = Field(default=True)
     fingerprint_secret: str = Field(default="change-me-in-production-fingerprint-secret")
 
     @property

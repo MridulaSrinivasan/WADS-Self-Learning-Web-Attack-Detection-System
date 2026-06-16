@@ -1,7 +1,8 @@
 """Sensitive data redaction service."""
 
 import json
-from typing import Any, Union
+from typing import Any, Union, Optional
+from urllib.parse import parse_qsl, urlencode
 
 REDACTION_MARKER = "[REDACTED]"
 
@@ -40,7 +41,7 @@ def _should_redact(key: str) -> bool:
 
 def redact_dict(data: dict[str, Any]) -> dict[str, Any]:
     """Redact sensitive values in a dictionary recursively.
-    
+
     Does not mutate the input dictionary.
     """
     if not isinstance(data, dict):
@@ -61,7 +62,7 @@ def redact_dict(data: dict[str, Any]) -> dict[str, Any]:
 
 def redact_list(data: list[Any]) -> list[Any]:
     """Redact sensitive values in a list recursively.
-    
+
     Does not mutate the input list.
     """
     redacted: list[Any] = []
@@ -77,7 +78,7 @@ def redact_list(data: list[Any]) -> list[Any]:
 
 def redact_headers(headers: dict[str, str]) -> dict[str, str]:
     """Redact sensitive headers (case-insensitive key matching).
-    
+
     Always redacts: Authorization, Proxy-Authorization, Cookie, Set-Cookie,
     X-API-Key, API-Key.
     Does not mutate the input dictionary.
@@ -95,39 +96,58 @@ def redact_headers(headers: dict[str, str]) -> dict[str, str]:
 
 def redact_query_params(params: dict[str, Any]) -> dict[str, Any]:
     """Redact sensitive query parameters.
-    
+
     Does not mutate the input dictionary.
     """
     return redact_dict(params)
 
 
-def redact_body(body: Union[str, dict, bytes, None]) -> Union[str, dict, None]:
+def redact_body(
+    body: Union[str, dict, bytes, None], content_type: Optional[str] = None
+) -> Union[str, dict, None]:
     """Redact sensitive data in request/response body.
-    
+
     Handles JSON objects, nested JSON, arrays, URL-encoded form data,
     invalid JSON, and binary content.
     Does not mutate the input.
     """
+    if body is None:
+        return None
+
     if isinstance(body, dict):
         return redact_dict(body)
-    elif isinstance(body, (str, bytes)):
-        if isinstance(body, bytes):
-            try:
-                body_str = body.decode("utf-8", errors="replace")
-            except Exception:
-                return None
-        else:
-            body_str = body
 
+    if isinstance(body, bytes):
         try:
-            data = json.loads(body_str)
-            if isinstance(data, dict):
-                redacted = redact_dict(data)
-                return json.dumps(redacted)
-            elif isinstance(data, list):
-                redacted = redact_list(data)
-                return json.dumps(redacted)
-        except (json.JSONDecodeError, ValueError):
-            pass
-        return body_str if isinstance(body, str) else None
-    return body
+            body_str = body.decode("utf-8", errors="replace")
+        except Exception:
+            return None
+    else:
+        body_str = body
+
+    # Try JSON parsing
+    try:
+        data = json.loads(body_str)
+        if isinstance(data, dict):
+            return json.dumps(redact_dict(data))
+        elif isinstance(data, list):
+            return json.dumps(redact_list(data))
+    except (json.JSONDecodeError, ValueError):
+        pass
+
+    # Try Form Data parsing if content_type matches or as fallback
+    is_form = content_type and "application/x-www-form-urlencoded" in content_type.lower()
+    if is_form or (not content_type and "=" in body_str and "&" in body_str):
+        # parse_qsl parses 'a=b&c=d' into [('a', 'b'), ('c', 'd')]
+        # keep_blank_values=True ensures we don't drop empty params
+        parsed = parse_qsl(body_str, keep_blank_values=True)
+        if parsed:
+            redacted_params = []
+            for k, v in parsed:
+                if _should_redact(k):
+                    redacted_params.append((k, REDACTION_MARKER))
+                else:
+                    redacted_params.append((k, v))
+            return urlencode(redacted_params)
+
+    return body_str

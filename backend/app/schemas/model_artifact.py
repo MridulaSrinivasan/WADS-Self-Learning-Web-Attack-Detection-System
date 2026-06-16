@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict
 class ModelMetricResponse(BaseModel):
     """Model metric response."""
 
-    model_config = ConfigDict(from_attributes=True)
+    model_config = ConfigDict(from_attributes=True, protected_namespaces=())
 
     id: UUID
     metric_name: str
@@ -22,6 +22,8 @@ class ModelMetricResponse(BaseModel):
 
 class ModelArtifactCreate(BaseModel):
     """Schema for creating model artifact."""
+
+    model_config = ConfigDict(protected_namespaces=())
 
     model_name: str
     version: str
@@ -41,7 +43,7 @@ class ModelArtifactUpdate(BaseModel):
 class ModelArtifactResponse(BaseModel):
     """Model artifact response."""
 
-    model_config = ConfigDict(from_attributes=True)
+    model_config = ConfigDict(from_attributes=True, protected_namespaces=())
 
     id: UUID
     model_name: str
@@ -58,7 +60,7 @@ class ModelArtifactResponse(BaseModel):
 class ModelArtifactDetailResponse(BaseModel):
     """Detailed model artifact response."""
 
-    model_config = ConfigDict(from_attributes=True)
+    model_config = ConfigDict(from_attributes=True, protected_namespaces=())
 
     id: UUID
     model_name: str

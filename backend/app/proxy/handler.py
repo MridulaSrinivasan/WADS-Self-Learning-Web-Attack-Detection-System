@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..core.config import Settings
 from ..core.fingerprinting import FingerprintService
-from ..core.redaction import redact_headers, redact_dict, redact_query_params
+from ..core.redaction import redact_headers, redact_query_params, redact_body
 from ..models import HttpRequest, HttpResponse
 from ..services.session_service import SessionService
 
@@ -42,7 +42,7 @@ class ProxyHandler:
         self.session_service = SessionService(session)
         self.upstream_url = settings.protected_target_url.rstrip("/")
         self.timeout = settings.proxy_timeout
-        self.max_body_capture = settings.proxy_max_body_size
+        self.max_body_capture = settings.proxy_capture_max_size
 
     def _get_safe_headers(self, headers: dict[str, str]) -> dict[str, str]:
         """Extract safe headers, excluding hop-by-hop headers."""
@@ -102,13 +102,13 @@ class ProxyHandler:
                 )
                 return response.status_code, response.content, dict(response.headers)
         except httpx.TimeoutException:
-            logger.error(f"Proxy timeout for {method} {url}")
+            logger.error(f"Proxy timeout for {method} {urlparse(url).path}")
             raise
         except httpx.ConnectError as e:
-            logger.error(f"Proxy connection error for {method} {url}: {e}")
+            logger.error(f"Proxy connection error for {method} {urlparse(url).path}: {e}")
             raise
         except Exception as e:
-            logger.error(f"Proxy error for {method} {url}: {e}")
+            logger.error(f"Proxy error for {method} {urlparse(url).path}: {e}")
             raise
 
     async def proxy_request(
@@ -121,7 +121,7 @@ class ProxyHandler:
         user_agent: Optional[str],
     ) -> tuple[int, bytes, dict[str, str], dict[str, Any]]:
         """Proxy a request and capture telemetry.
-        
+
         Performs redaction and fingerprinting to generate safe metadata
         without logging or persisting raw sensitive values.
         """
@@ -149,11 +149,19 @@ class ProxyHandler:
         headers_for_upstream = self._get_safe_headers(headers)
         headers_for_telemetry = redact_headers(headers_for_upstream)
 
-        # Body fingerprinting and size tracking
+        content_type = headers.get("content-type")
+
+        # Body size tracking and forward limit check
         body_size = len(body) if body else 0
-        body_fp = self.fingerprint_service.fingerprint_body(
-            body.decode("utf-8", errors="replace") if body else None
-        )
+        if body_size > self.settings.proxy_max_forward_body_bytes:
+            return 413, b'{"error": "Payload Too Large"}', {"content-type": "application/json"}, {}
+
+        is_oversized_capture = body_size > self.max_body_capture
+        redacted_body = None
+        if body and not is_oversized_capture:
+            redacted_body = redact_body(body, content_type)
+
+        body_fp = self.fingerprint_service.fingerprint_body(body)
 
         # Fingerprint request headers for telemetry
         headers_fp = self.fingerprint_service.fingerprint_body(
@@ -179,9 +187,16 @@ class ProxyHandler:
 
         # Capture response telemetry
         response_headers_safe = redact_headers(dict(response_headers_dict))
-        response_body_fp = self.fingerprint_service.fingerprint_body(
-            response_body.decode("utf-8", errors="replace") if response_body else None
-        )
+        response_body_size = len(response_body) if response_body else 0
+        is_response_oversized = response_body_size > self.max_body_capture
+        response_content_type = response_headers_dict.get("content-type")
+
+        redacted_response_body = None
+        if response_body and not is_response_oversized:
+            redacted_response_body = redact_body(response_body, response_content_type)
+
+        response_body_fp = self.fingerprint_service.fingerprint_body(response_body)
+
         response_headers_fp = self.fingerprint_service.fingerprint_body(
             json.dumps(response_headers_safe, sort_keys=True)
         )
@@ -197,18 +212,22 @@ class ProxyHandler:
             "query_params": query_params_safe,
             "request_headers": headers_for_telemetry,
             "body_size": body_size,
-            "content_type": headers.get("content-type"),
+            "content_type": content_type,
             "processing_duration_ms": duration * 1000,
-            "forwarded": status_code not in (502, 504),
+            "forwarded": status_code not in (502, 504, 413),
+            "is_oversized": is_oversized_capture,
+            "request_body": redacted_body,
         }
 
         # Prepare safe response metadata
         response_metadata: dict[str, Any] = {
             "response_body_fingerprint": response_body_fp,
             "response_headers": response_headers_safe,
-            "body_size": len(response_body),
-            "content_type": response_headers_dict.get("content-type"),
+            "body_size": response_body_size,
+            "content_type": response_content_type,
             "is_error": status_code >= 400,
+            "is_oversized": is_response_oversized,
+            "response_body": redacted_response_body,
         }
 
         # Persist request
@@ -241,6 +260,8 @@ class ProxyHandler:
         except Exception as e:
             await self.session.rollback()
             logger.error(f"Failed to persist telemetry for request {request_id}: {e}")
+            if not self.settings.proxy_persistence_fail_open:
+                raise
 
         # Update session profile
         try:

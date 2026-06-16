@@ -281,11 +281,11 @@ python -m app.scripts.seed_demo_data
 - [ ] Repository layer
 - [ ] Seed data
 
-### Phase 3: Reverse Proxy
-- [ ] HTTP proxy implementation
-- [ ] Request capture
-- [ ] Response capture
-- [ ] Redaction logic
+### Phase 3: Reverse Proxy ✅
+- [x] HTTP proxy implementation
+- [x] Request capture
+- [x] Response capture
+- [x] Redaction logic
 
 ### Phase 4: Rule-Based Detection
 - [ ] Normalization
@@ -337,8 +337,12 @@ APP_DEBUG=false
 SECRET_KEY=your-secret-key
 
 # Proxy
-PROTECTED_TARGET_URL=http://juice-shop:3000
-PROXY_TIMEOUT=30
+PROXY_UPSTREAM_URL=http://juice-shop:3000
+PROXY_TIMEOUT_SECONDS=30
+PROXY_MAX_FORWARD_BODY_BYTES=10485760
+PROXY_CAPTURE_MAX_SIZE=1048576
+PROXY_PERSISTENCE_FAIL_OPEN=true
+FINGERPRINT_SECRET=change-me-in-production-fingerprint-secret
 
 # Detection thresholds
 BEHAVIOR_REQUEST_RATE_THRESHOLD=100
@@ -424,6 +428,5 @@ For issues or questions:
 
 ---
 
-**Status**: 🚀 Phase 1 Complete - Ready for Phase 2
-
+**Status**: ✅ Phase 3B Complete - Phase 3C Persistence Pending
 Last Updated: 2026-06-16
