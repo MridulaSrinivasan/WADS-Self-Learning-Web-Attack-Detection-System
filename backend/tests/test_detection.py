@@ -1,0 +1,245 @@
+"""Tests for detection, behavior tracking, and risk scoring."""
+
+from __future__ import annotations
+
+from typing import Any, cast
+from uuid import uuid4
+
+import pytest
+from sqlalchemy import select
+
+from app.detection.behavior import BehaviorTracker
+from app.detection.features import NormalizedRequestFeatures, build_normalized_features
+from app.detection.rules import RuleEngine
+from app.detection.service import DetectionService
+from app.models import Alert, EntityRisk, HttpRequest, SecurityEvent, SessionProfile
+from app.risk.scoring import RiskScorer
+
+
+class FakeRedis:
+    """Tiny async Redis fake for behavior tests."""
+
+    def __init__(self) -> None:
+        self.zsets: dict[str, dict[str, float]] = {}
+        self.sets: dict[str, set[str]] = {}
+        self.values: dict[str, str] = {}
+        self.lists: dict[str, list[str]] = {}
+
+    async def zadd(self, name: str, mapping: dict[str, float]) -> None:
+        self.zsets.setdefault(name, {}).update(mapping)
+
+    async def zremrangebyscore(self, name: str, min: float, max: float) -> None:
+        current = self.zsets.setdefault(name, {})
+        for key, score in list(current.items()):
+            if min <= score <= max:
+                del current[key]
+
+    async def zcard(self, name: str) -> int:
+        return len(self.zsets.get(name, {}))
+
+    async def sadd(self, name: str, *values: str) -> None:
+        self.sets.setdefault(name, set()).update(values)
+
+    async def scard(self, name: str) -> int:
+        return len(self.sets.get(name, set()))
+
+    async def incr(self, name: str) -> int:
+        value = int(self.values.get(name, "0")) + 1
+        self.values[name] = str(value)
+        return value
+
+    async def expire(self, name: str, time: int) -> None:
+        return None
+
+    async def get(self, name: str) -> Any:
+        return self.values.get(name)
+
+    async def set(self, name: str, value: Any, ex: int | None = None) -> None:
+        self.values[name] = str(value)
+
+    async def lpush(self, name: str, *values: str) -> None:
+        current = self.lists.setdefault(name, [])
+        for value in values:
+            current.insert(0, value)
+
+    async def ltrim(self, name: str, start: int, end: int) -> None:
+        self.lists[name] = self.lists.get(name, [])[start : end + 1]
+
+    async def lrange(self, name: str, start: int, end: int) -> list[str]:
+        return self.lists.get(name, [])[start : end + 1]
+
+
+class FailingRedis(FakeRedis):
+    """Redis fake that fails every operation."""
+
+    async def zadd(self, name: str, mapping: dict[str, float]) -> None:
+        raise RuntimeError("redis unavailable")
+
+
+def make_features(**overrides: Any) -> NormalizedRequestFeatures:
+    """Build default safe features for tests."""
+    data = {
+        "request_id": uuid4(),
+        "session_fingerprint": "session-fp",
+        "source_fingerprint": "source-fp",
+        "user_agent_fingerprint": "ua-fp",
+        "method": "GET",
+        "path": "/products",
+        "query_params": {},
+        "headers": {"user-agent": "test"},
+        "body_size": 0,
+        "content_type": None,
+        "response_status": 200,
+        "duration_ms": 12.0,
+        "safe_body": None,
+        "request_rate": 0.0,
+        "endpoint_diversity": 0,
+        "session_age_seconds": 0.0,
+        "previous_risk": 0.0,
+        "auth_failure_count": 0,
+        "status_4xx_count": 0,
+    }
+    data.update(overrides)
+    return build_normalized_features(**cast(Any, data))
+
+
+def test_rule_accuracy_for_common_attacks() -> None:
+    """Detect representative attack families."""
+    engine = RuleEngine()
+    features = make_features(
+        path="/search?q=%27%20union%20select%20password%20from%20users",
+        query_params={"q": "' union select password from users"},
+    )
+
+    findings = engine.evaluate(features)
+
+    assert any(finding.category == "sql_injection" for finding in findings)
+
+
+def test_rule_false_positive_controls() -> None:
+    """Benign search text should not trigger injection rules."""
+    engine = RuleEngine()
+    features = make_features(
+        path="/search?q=union%20square%20select%20coffee",
+        query_params={"q": "union square select coffee"},
+        safe_body="normal customer search",
+    )
+
+    findings = engine.evaluate(features)
+
+    assert [finding.category for finding in findings] == []
+
+
+def test_rule_behavioral_categories() -> None:
+    """Behavior-derived rules detect brute force and recon patterns."""
+    engine = RuleEngine()
+    features = make_features(
+        path="/login",
+        response_status=401,
+        request_rate=25,
+        endpoint_diversity=15,
+        auth_failure_count=9,
+        status_4xx_count=7,
+    )
+
+    categories = {finding.category for finding in engine.evaluate(features)}
+
+    assert "brute_force" in categories
+    assert "credential_stuffing" in categories
+    assert "scanner_recon" in categories
+
+
+@pytest.mark.asyncio
+async def test_behavior_counters() -> None:
+    """Behavior tracker records bursts, failures, and endpoint diversity."""
+    redis = FakeRedis()
+    tracker = BehaviorTracker(redis, window_seconds=60)
+    features = make_features(path="/login", response_status=401)
+
+    first = await tracker.update(features, now=100.0)
+    second = await tracker.update(make_features(path="/admin", response_status=404), now=101.0)
+
+    assert first.request_rate == 1.0
+    assert second.request_rate == 2.0
+    assert second.endpoint_diversity == 2
+    assert second.status_4xx_count == 2
+
+
+@pytest.mark.asyncio
+async def test_redis_fallback_does_not_raise() -> None:
+    """Redis failure returns a fallback snapshot instead of raising."""
+    tracker = BehaviorTracker(FailingRedis(), window_seconds=60)
+
+    snapshot = await tracker.update(make_features(), now=100.0)
+
+    assert snapshot.redis_available is False
+    assert snapshot.anomaly_score == 0.0
+
+
+def test_risk_scoring_components() -> None:
+    """Risk scoring combines rule, behavior, history, endpoint, failures, and ML."""
+    features = make_features(
+        path="/admin/login",
+        previous_risk=40.0,
+        auth_failure_count=5,
+        ml_score=80.0,
+    )
+    findings = RuleEngine().evaluate(
+        make_features(path="/admin/login?q=' or 1=1", query_params={"q": "' or 1=1"})
+    )
+
+    risk = RiskScorer().score(
+        features,
+        findings,
+        behavior=type("Snapshot", (), {"anomaly_score": 50.0})(),
+        entity_history=30.0,
+        analyst_feedback_adjustment=-5.0,
+    )
+
+    assert 0.0 <= risk.score <= 100.0
+    assert risk.components["rule_score"] > 0
+    assert risk.components["endpoint_sensitivity"] == 15.0
+    assert risk.components["ml_score"] == 6.4
+
+
+@pytest.mark.asyncio
+async def test_detection_persistence(db_session) -> None:
+    """Detection service persists events, alerts, and risk profile updates."""
+    request_id = uuid4()
+    db_session.add(
+        HttpRequest(
+            id=request_id,
+            session_id="session-fp",
+            method="GET",
+            path="/search",
+            url="http://target/search",
+            source_ip_fingerprint="source-fp",
+            user_agent_fingerprint="ua-fp",
+        )
+    )
+    await db_session.commit()
+    features = make_features(
+        request_id=request_id,
+        path="/search?q=<script>alert(1)</script>",
+        query_params={"q": "<script>alert(1)</script>"},
+        source_fingerprint="source-fp",
+    )
+    snapshot = type("Snapshot", (), {"anomaly_score": 10.0})()
+
+    findings, risk = await DetectionService(db_session).analyze_and_persist(
+        features,
+        snapshot,
+    )
+
+    events = (await db_session.execute(select(SecurityEvent))).scalars().all()
+    alerts = (await db_session.execute(select(Alert))).scalars().all()
+    session_profile = (await db_session.execute(select(SessionProfile))).scalars().one()
+    entity_risk = (await db_session.execute(select(EntityRisk))).scalars().one()
+
+    assert findings
+    assert risk.score > 0
+    assert len(events) == len(findings)
+    assert alerts
+    assert session_profile.risk_score == risk.score
+    assert entity_risk.risk_score == risk.score
+    assert "script" in str(events[0].details["evidence"]).lower()

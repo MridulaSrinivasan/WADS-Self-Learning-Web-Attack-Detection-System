@@ -37,7 +37,6 @@ from app.models import (  # noqa: E402
     ResponseActionLog,
     BlockedEntity,
     ModelArtifact,
-    ModelMetric,
     AnalystFeedback,
     FeedbackLabel,
     TrainingRun,
@@ -267,29 +266,18 @@ async def seed_data():
             model_name="attack_detector_v1",
             version="1.0.0",
             model_type="xgboost",
-            description="Demo attack detection model",
+            description="Inactive demo model placeholder; not trained from real datasets",
             s3_path="models/attack_detector_v1/1.0.0/model.pkl",
             metadata_path="models/attack_detector_v1/1.0.0/metadata.json",
-            status=ModelStatus.ACTIVE,
-            is_active=True,
-            extra_metadata={"demo": True, "framework": "xgboost"},
+            status=ModelStatus.CANDIDATE,
+            is_active=False,
+            extra_metadata={
+                "demo": True,
+                "framework": "xgboost",
+                "note": "No demo metrics are generated; use the ML training pipeline for real metrics.",
+            },
         )
         session.add(model)
-
-        # model_metric: model_id, metric_name, metric_value, metric_type,
-        #   dataset_size, recorded_at, metadata
-        for metric_name, value in [("accuracy", 0.92), ("precision", 0.88), ("recall", 0.85)]:
-            metric = ModelMetric(
-                id=uuid.uuid4(),
-                model_id=model.id,
-                metric_name=metric_name,
-                metric_value=value,
-                metric_type="performance",
-                dataset_size=5000,
-                recorded_at=now - timedelta(days=1),
-                extra_metadata={"demo": True},
-            )
-            session.add(metric)
 
         # analyst_feedback: alert_id, label, analyst_id, comments,
         #   used_in_training, metadata

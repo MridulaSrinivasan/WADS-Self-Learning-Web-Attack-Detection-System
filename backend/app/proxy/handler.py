@@ -3,20 +3,23 @@
 import json
 import logging
 import time
+from datetime import datetime
 from typing import Optional, Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 from uuid import uuid4
 
 import httpx
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..core.config import Settings
 from ..core.fingerprinting import FingerprintService
 from ..core.redaction import redact_headers, redact_query_params, redact_body
-from ..models import HttpRequest, HttpResponse
+from ..models import HttpRequest, HttpResponse, SessionProfile
 from ..services.session_service import SessionService
 
 logger = logging.getLogger(__name__)
+BODY_PREVIEW_LIMIT = 4096
 
 HOP_BY_HOP_HEADERS = {
     "connection",
@@ -28,6 +31,11 @@ HOP_BY_HOP_HEADERS = {
     "transfer-encoding",
     "upgrade",
     "host",
+    "content-length",
+}
+
+DECODED_RESPONSE_HEADERS = {
+    "content-encoding",
     "content-length",
 }
 
@@ -43,6 +51,20 @@ class ProxyHandler:
         self.upstream_url = settings.protected_target_url.rstrip("/")
         self.timeout = settings.proxy_timeout
         self.max_body_capture = settings.proxy_capture_max_size
+        self.max_response_body_capture = settings.proxy_response_capture_max_size
+
+    def _safe_body_preview(self, redacted_body: Any, is_oversized: bool) -> Any:
+        """Return a redacted body preview, never a complete captured body."""
+        if redacted_body is None:
+            return None
+        if isinstance(redacted_body, (dict, list)):
+            text = json.dumps(redacted_body, sort_keys=True)
+        else:
+            text = str(redacted_body)
+        preview = text[:BODY_PREVIEW_LIMIT]
+        if is_oversized or len(text) > BODY_PREVIEW_LIMIT:
+            return f"{preview}[TRUNCATED]"
+        return f"{preview}[BODY_PREVIEW]"
 
     def _get_safe_headers(self, headers: dict[str, str]) -> dict[str, str]:
         """Extract safe headers, excluding hop-by-hop headers."""
@@ -53,6 +75,13 @@ class ProxyHandler:
                 safe[key] = value
         return safe
 
+    def _get_safe_response_headers(self, headers: dict[str, str]) -> dict[str, str]:
+        """Return response headers that match the decoded body sent to clients."""
+        safe = self._get_safe_headers(headers)
+        return {
+            key: value for key, value in safe.items() if key.lower() not in DECODED_RESPONSE_HEADERS
+        }
+
     def _extract_query_params(self, path: str) -> dict[str, Any]:
         """Extract query parameters from path."""
         parsed = urlparse(path)
@@ -61,9 +90,23 @@ class ProxyHandler:
         params = parse_qs(parsed.query, keep_blank_values=True)
         return {k: v[0] if len(v) == 1 else v for k, v in params.items()}
 
+    def _redact_path(self, path: str) -> str:
+        """Redact sensitive query values before storing request paths."""
+        parsed = urlparse(path)
+        if not parsed.query:
+            return path
+        params = parse_qs(parsed.query, keep_blank_values=True)
+        redacted = redact_query_params(params)
+        redacted_query = urlencode(redacted, doseq=True)
+        return urlunparse(
+            ("", "", parsed.path or "/", parsed.params, redacted_query, parsed.fragment)
+        )
+
     def _get_session_cookie_value(self, headers: dict[str, str]) -> Optional[str]:
         """Extract session cookie value from headers."""
-        cookie_header = headers.get("cookie")
+        cookie_header = next(
+            (value for key, value in headers.items() if key.lower() == "cookie"), None
+        )
         if not cookie_header:
             return None
         for cookie in cookie_header.split(";"):
@@ -76,7 +119,9 @@ class ProxyHandler:
 
     def _get_auth_token_value(self, headers: dict[str, str]) -> Optional[str]:
         """Extract authorization token from headers."""
-        auth_header = headers.get("authorization", "")
+        auth_header = next(
+            (value for key, value in headers.items() if key.lower() == "authorization"), ""
+        )
         if auth_header.lower().startswith("bearer "):
             return auth_header[7:].strip()
         return None
@@ -144,6 +189,7 @@ class ProxyHandler:
         # Extract and redact query parameters and headers for telemetry
         query_params_raw = self._extract_query_params(path)
         query_params_safe = redact_query_params(query_params_raw)
+        safe_path = self._redact_path(path)
 
         # Get safe headers for forwarding (preserve originals for upstream)
         headers_for_upstream = self._get_safe_headers(headers)
@@ -186,9 +232,11 @@ class ProxyHandler:
             duration = time.time() - start_time
 
         # Capture response telemetry
-        response_headers_safe = redact_headers(dict(response_headers_dict))
+        response_headers_safe = redact_headers(
+            self._get_safe_response_headers(dict(response_headers_dict))
+        )
         response_body_size = len(response_body) if response_body else 0
-        is_response_oversized = response_body_size > self.max_body_capture
+        is_response_oversized = response_body_size > self.max_response_body_capture
         response_content_type = response_headers_dict.get("content-type")
 
         redacted_response_body = None
@@ -216,7 +264,7 @@ class ProxyHandler:
             "processing_duration_ms": duration * 1000,
             "forwarded": status_code not in (502, 504, 413),
             "is_oversized": is_oversized_capture,
-            "request_body": redacted_body,
+            "request_body": self._safe_body_preview(redacted_body, is_oversized_capture),
         }
 
         # Prepare safe response metadata
@@ -227,7 +275,7 @@ class ProxyHandler:
             "content_type": response_content_type,
             "is_error": status_code >= 400,
             "is_oversized": is_response_oversized,
-            "response_body": redacted_response_body,
+            "response_body": self._safe_body_preview(redacted_response_body, is_response_oversized),
         }
 
         # Persist request
@@ -236,8 +284,8 @@ class ProxyHandler:
                 id=request_id,
                 session_id=session_fp,
                 method=method,
-                path=path,
-                url=f"{self.upstream_url}{path}",
+                path=safe_path,
+                url=f"{self.upstream_url}{safe_path}",
                 source_ip_fingerprint=ip_fp,
                 user_agent_fingerprint=ua_fp,
                 request_body_hash=body_fp,
@@ -256,6 +304,35 @@ class ProxyHandler:
                 extra_metadata=response_metadata,
             )
             self.session.add(http_response)
+
+            session_profile = await self.session.scalar(
+                select(SessionProfile).where(SessionProfile.session_id_fingerprint == session_fp)
+            )
+            now = datetime.utcnow()
+            if isinstance(session_profile, SessionProfile):
+                session_profile.request_count += 1
+                if status_code >= 400:
+                    session_profile.error_count += 1
+                session_profile.last_seen = now
+                session_profile.risk_score = max(session_profile.risk_score, 0.0)
+                session_profile.anomaly_score = max(session_profile.anomaly_score, 0.0)
+                session_profile.is_blocked = session_profile.is_blocked or status_code == 413
+            else:
+                self.session.add(
+                    SessionProfile(
+                        session_id_fingerprint=session_fp,
+                        session_id=session_fp,
+                        request_count=1,
+                        error_count=1 if status_code >= 400 else 0,
+                        anomaly_score=0.0,
+                        risk_score=0.0,
+                        is_blocked=status_code == 413,
+                        first_seen=now,
+                        last_seen=now,
+                        extra_metadata={},
+                    )
+                )
+
             await self.session.commit()
         except Exception as e:
             await self.session.rollback()
@@ -263,13 +340,12 @@ class ProxyHandler:
             if not self.settings.proxy_persistence_fail_open:
                 raise
 
-        # Update session profile
-        try:
-            await self.session_service.update_session(session_fp, status_code >= 400)
-        except Exception as e:
-            logger.error(f"Failed to update session profile: {e}")
-
-        return status_code, response_body, response_headers_dict, request_metadata
+        return (
+            status_code,
+            response_body,
+            self._get_safe_response_headers(response_headers_dict),
+            request_metadata,
+        )
 
     def _derive_session_fingerprint(self, ip_fp: str, ua_fp: str) -> str:
         """Legacy method for backward compatibility."""

@@ -58,7 +58,11 @@ services:
       APP_LOG_LEVEL: INFO
       SECRET_KEY: change-me-in-production-12345678901234567890
       CORS_ORIGINS: http://localhost:5173,http://localhost:3000
+      ADMIN_USERNAME: ""
+      ADMIN_PASSWORD_HASH: ""
+      ACCESS_TOKEN_EXPIRE_MINUTES: "30"
       PROTECTED_TARGET_URL: http://juice-shop:3000
+      PROXY_UPSTREAM_URL: http://juice-shop:3000
     ports:
       - "8000:8000"
     depends_on:
@@ -74,7 +78,7 @@ services:
     networks:
       - wads-network
     restart: unless-stopped
-    command: python -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+    command: python -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload --no-access-log
     healthcheck:
       test:
         - CMD

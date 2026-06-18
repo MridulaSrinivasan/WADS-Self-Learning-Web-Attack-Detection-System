@@ -43,10 +43,9 @@ async def proxy(request: Request, path: str) -> Response:
             if request.url.query:
                 full_path = f"/{path}?{request.url.query}"
 
-            # Read body
-            body: Optional[bytes] = None
-            if method in ("POST", "PUT", "PATCH"):
-                body = await request.body()
+            # Read body for any supported method; some clients send bodies with DELETE/OPTIONS.
+            body_bytes = await request.body()
+            body: Optional[bytes] = body_bytes or None
 
             # Get request headers
             headers = dict(request.headers)

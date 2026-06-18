@@ -1,6 +1,7 @@
 """Sensitive data redaction service."""
 
 import json
+import re
 from typing import Any, Union, Optional
 from urllib.parse import parse_qsl, urlencode
 
@@ -26,17 +27,56 @@ SENSITIVE_KEYS = {
     "session_id",
     "jwt",
     "private_key",
+    "privatekey",
     "credit_card",
     "card_number",
     "cardnumber",
+    "cc_number",
+    "ccnum",
+    "card",
     "cvv",
+    "cvc",
     "pin",
 }
 
 
 def _should_redact(key: str) -> bool:
     """Check if a key should be redacted (case-insensitive)."""
-    return key.lower() in SENSITIVE_KEYS
+    normalized = key.lower().replace("-", "_")
+    return normalized in SENSITIVE_KEYS or any(part in normalized for part in SENSITIVE_KEYS)
+
+
+def _looks_binary(body: bytes) -> bool:
+    """Return true when bytes are unlikely to be safe text."""
+    if b"\x00" in body:
+        return True
+    sample = body[:1024]
+    if not sample:
+        return False
+    control_count = sum(1 for byte in sample if byte < 32 and byte not in (9, 10, 13))
+    return control_count / len(sample) > 0.1
+
+
+def _redact_sensitive_text(text: str) -> str:
+    """Redact common sensitive tokens in malformed or plain text bodies."""
+    key_pattern = "|".join(sorted(re.escape(key) for key in SENSITIVE_KEYS))
+    text = re.sub(
+        rf"(?i)((?:['\"])?\b(?:{key_pattern})\b(?:['\"])?\s*[:=]\s*)(['\"]?)[^&\s,'\"}}]+(\2)",
+        rf"\1\2{REDACTION_MARKER}\3",
+        text,
+    )
+    text = re.sub(
+        r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}",
+        REDACTION_MARKER,
+        text,
+    )
+    text = re.sub(
+        r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----",
+        REDACTION_MARKER,
+        text,
+        flags=re.DOTALL,
+    )
+    return text
 
 
 def redact_dict(data: dict[str, Any]) -> dict[str, Any]:
@@ -118,9 +158,11 @@ def redact_body(
         return redact_dict(body)
 
     if isinstance(body, bytes):
+        if _looks_binary(body):
+            return None
         try:
-            body_str = body.decode("utf-8", errors="replace")
-        except Exception:
+            body_str = body.decode("utf-8")
+        except UnicodeDecodeError:
             return None
     else:
         body_str = body
@@ -150,4 +192,4 @@ def redact_body(
                     redacted_params.append((k, v))
             return urlencode(redacted_params)
 
-    return body_str
+    return _redact_sensitive_text(body_str)

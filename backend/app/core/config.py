@@ -28,6 +28,9 @@ class Settings(BaseSettings):
     # Security
     secret_key: str = Field(default="change-me-in-production-secret")
     cors_origins: str = Field(default="http://localhost:5173,http://localhost:3000")
+    admin_username: Optional[str] = Field(default=None)
+    admin_password_hash: Optional[str] = Field(default=None)
+    access_token_expire_minutes: int = Field(default=30)
 
     # Proxy
     proxy_upstream_url: str = Field(default="http://juice-shop:3000")
@@ -35,6 +38,7 @@ class Settings(BaseSettings):
     proxy_max_forward_body_bytes: int = Field(default=10485760)
     proxy_capture_max_size: int = Field(default=1048576)
     proxy_persistence_fail_open: bool = Field(default=True)
+    proxy_response_capture_max_size: int = Field(default=1048576)
     fingerprint_secret: str = Field(default="change-me-in-production-fingerprint-secret")
 
     @property

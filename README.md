@@ -1,342 +1,215 @@
 # Self-Learning Web Attack Chain Detection and Automated Response System
 
-A comprehensive, production-grade academic cybersecurity project that implements an intelligent reverse proxy with multi-layer attack detection, behavioral analysis, machine learning inference, and automated response capabilities.
+A comprehensive academic cybersecurity project that implements an intelligent reverse proxy with multi-layer attack detection, behavioral analysis, machine learning inference, and automated response capabilities.
 
-## 🎯 Project Overview
+## Project Overview
 
-This system acts as a security reverse proxy sitting between clients and protected web applications (like OWASP Juice Shop). It captures and analyzes HTTP traffic in real-time to detect sophisticated attack chains, correlate suspicious events, and provide automated or manual responses while maintaining an analyst-friendly SOC dashboard.
+This system acts as a security reverse proxy sitting between clients and protected web applications, such as OWASP Juice Shop. It captures and analyzes HTTP traffic in real time to detect attack chains, correlate suspicious events, and support automated or manual response through an analyst-friendly SOC dashboard.
 
-**⚠️ ETHICAL USE NOTICE**: This project is designed exclusively for authorized defensive testing and educational purposes. It may only be deployed against systems you own or have explicit written permission to test. Unauthorized access to computer systems is illegal.
+**Ethical use notice:** This project is designed exclusively for authorized defensive testing and educational purposes. Deploy it only against systems you own or have explicit written permission to test. Unauthorized access to computer systems is illegal.
 
-## 🏗️ Architecture
+## Architecture
 
-```
+```text
 Client Request
-    ↓
+    |
+    v
 FastAPI Reverse Proxy
-    ↓
+    |
+    v
 Request Normalization & Feature Extraction
-    ↓
-┌─────────────────────────────────────────┐
-│ Multi-Layer Detection Pipeline          │
-├─────────────────────────────────────────┤
-│ 1. Rule-Based Detection (YAML)          │
-│ 2. Behavioral Anomaly Detection (Redis) │
-│ 3. ML-Based Detection (SKLearn/XGBoost) │
-│ 4. Sequence Analysis (LSTM optional)    │
-└─────────────────────────────────────────┘
-    ↓
+    |
+    v
+Multi-Layer Detection Pipeline
+  - Rule-Based Detection
+  - Behavioral Anomaly Detection
+  - ML-Based Detection
+  - Optional Sequence Analysis
+    |
+    v
 Attack Chain Correlation & MITRE Mapping
-    ↓
-Dynamic Risk Scoring (0-100)
-    ↓
+    |
+    v
+Dynamic Risk Scoring
+    |
+    v
 Automated Response Policy Engine
-    ↓
-┌──────────────────────┐
-│ Response Actions     │
-├──────────────────────┤
-│ Allow & Log          │
-│ Rate Limit           │
-│ Block Request        │
-│ Temporary Block IP   │
-│ Require Review       │
-└──────────────────────┘
-    ↓
-Protected Application (Juice Shop)
-    ↓
-Response + Alert Streaming → SOC Dashboard (React)
+  - Allow & Log
+  - Rate Limit
+  - Block Request
+  - Temporary Block IP
+  - Require Review
+    |
+    v
+Protected Application
+    |
+    v
+Response + Alert Streaming -> SOC Dashboard
 ```
 
-## ✨ Key Features
+## Key Features
 
 ### Detection Capabilities
-- ✅ SQL Injection, XSS, Command Injection, Path Traversal
-- ✅ NoSQL, LDAP, Template Injection
-- ✅ SSRF, XXE, Open Redirect detection
-- ✅ Behavioral anomaly detection (rate limiting, enumeration, brute force)
-- ✅ ML-based unknown-attack detection
-- ✅ Attack-chain correlation across sessions
-- ✅ MITRE ATT&CK framework mapping
+
+- SQL injection, XSS, command injection, and path traversal detection
+- NoSQL, LDAP, template injection, SSRF, XXE, and open redirect detection
+- Behavioral anomaly detection for rate limiting, enumeration, and brute force patterns
+- ML-based unknown-attack detection
+- Attack-chain correlation across sessions
+- MITRE ATT&CK framework mapping
 
 ### Backend Capabilities
-- ✅ Async FastAPI with full REST API
-- ✅ Real-time WebSocket alerts
-- ✅ PostgreSQL persistence
-- ✅ Redis for behavioral tracking
-- ✅ Configurable security rules (YAML/JSON)
-- ✅ Model registry with hot-reload
-- ✅ Self-learning with analyst feedback
-- ✅ Comprehensive audit logging
 
-### Frontend (SOC Dashboard)
-- ✅ Professional dark-theme dashboard
-- ✅ Real-time event stream
-- ✅ Alert management (new, acknowledged, resolved)
-- ✅ Attack-chain visualization
-- ✅ Session & request explorer
-- ✅ ML model management
-- ✅ Blocked-entity management
-- ✅ System health monitoring
+- Async FastAPI REST API
+- Real-time WebSocket alerts
+- PostgreSQL persistence
+- Redis-backed behavioral tracking
+- Configurable security rules
+- Model registry with reload support
+- Analyst feedback and retraining workflow
+- Comprehensive audit logging
 
-## 🛠️ Technology Stack
+### Frontend SOC Dashboard
+
+- Dark responsive dashboard
+- Real-time event stream
+- Alert management
+- Attack-chain visualization
+- Session and request explorer
+- ML model management
+- Blocked-entity management
+- System health monitoring
+
+## Technology Stack
 
 ### Backend
+
 - Python 3.11+
-- FastAPI 0.109+
-- SQLAlchemy 2.0 (async)
+- FastAPI
+- SQLAlchemy 2.0 async
 - PostgreSQL 16
 - Redis 7
-- Scikit-learn, XGBoost
-- Pandas, NumPy
-- Uvicorn, APScheduler
+- Scikit-learn and XGBoost
+- Pandas and NumPy
+- Uvicorn and APScheduler
 
 ### Frontend
+
 - React 18
 - TypeScript
 - Vite
 - Tailwind CSS
-- shadcn/ui
 - Recharts
-- TanStack Query & Table
+- TanStack Query and Table
 - Lucide React
 
 ### Infrastructure
-- Docker & Docker Compose
-- OWASP Juice Shop (protected app)
 
-## 📦 Project Structure
+- Docker and Docker Compose
+- OWASP Juice Shop as the protected demo application
 
-```
+## Project Structure
+
+```text
 wds/
-├── backend/
-│   ├── app/
-│   │   ├── api/routes/         # REST API endpoints
-│   │   ├── core/               # Config, logging, security
-│   │   ├── proxy/              # Reverse proxy logic
-│   │   ├── detection/          # Detection engines
-│   │   ├── correlation/        # Attack chain correlation
-│   │   ├── risk/               # Risk scoring
-│   │   ├── response/           # Automated response
-│   │   ├── ml/                 # ML pipelines
-│   │   ├── models/             # SQLAlchemy models
-│   │   ├── db/                 # Database setup
-│   │   └── main.py             # FastAPI app
-│   ├── alembic/                # Database migrations
-│   ├── tests/                  # Unit & integration tests
-│   ├── requirements.txt
-│   └── Dockerfile
-├── frontend/
-│   ├── src/
-│   │   ├── components/         # React components
-│   │   ├── pages/              # Page components
-│   │   ├── hooks/              # Custom hooks
-│   │   └── services/           # API clients
-│   ├── package.json
-│   └── Dockerfile
-├── datasets/                   # Training data
-│   ├── raw/
-│   └── processed/
-├── models/                     # Model artifacts
-│   ├── active/
-│   ├── candidates/
-│   └── archived/
-├── docs/                       # Documentation
-├── docker-compose.yml
-├── .gitignore
-└── README.md
+|-- backend/
+|   |-- app/
+|   |   |-- api/routes/       # REST API endpoints
+|   |   |-- core/             # Config, logging, security
+|   |   |-- proxy/            # Reverse proxy logic
+|   |   |-- detection/        # Detection engines
+|   |   |-- correlation/      # Attack-chain correlation
+|   |   |-- risk/             # Risk scoring
+|   |   |-- response/         # Automated response
+|   |   |-- ml/               # ML pipelines
+|   |   |-- models/           # SQLAlchemy models
+|   |   |-- db/               # Database setup
+|   |   `-- main.py           # FastAPI app
+|   |-- alembic/              # Database migrations
+|   |-- tests/                # Unit and integration tests
+|   |-- requirements.txt
+|   `-- Dockerfile
+|-- frontend/
+|   |-- src/
+|   |   |-- components/
+|   |   |-- hooks/
+|   |   |-- services/
+|   |   `-- types/
+|   |-- package.json
+|   `-- Dockerfile
+|-- datasets/
+|-- models/
+|-- docs/
+|-- docker-compose.yml
+|-- .gitignore
+`-- README.md
 ```
 
-## 🚀 Quick Start
+## Quick Start
 
 ### Prerequisites
-- Docker & Docker Compose
-- Python 3.11+ (for local development)
-- PostgreSQL client tools (optional)
 
-### Using Docker Compose (Recommended)
+- Docker and Docker Compose
+- Python 3.11+ for local backend development
+- Node.js and npm for local frontend development
+
+### Docker Compose
 
 ```bash
-# Clone/download the project
 cd wds
-
-# Start all services
-docker-compose up -d
-
-# Services will be available at:
-# SOC Dashboard: http://localhost:5173
-# API: http://localhost:8000
-# API Docs: http://localhost:8000/docs
-# Juice Shop: http://localhost:3000
-# PostgreSQL: localhost:5432
-# Redis: localhost:6379
-
-# View logs
-docker-compose logs -f backend
-
-# Stop services
-docker-compose down
+docker compose up -d --build
 ```
 
-### Local Development Setup
+Services:
+
+- SOC Dashboard: `http://localhost:5173`
+- API: `http://localhost:8000`
+- API Docs: `http://localhost:8000/docs`
+- Juice Shop: `http://localhost:3000`
+- PostgreSQL: `localhost:5432`
+- Redis: `localhost:6379`
+
+Useful commands:
 
 ```bash
-# Backend setup
+docker compose logs -f backend
+docker compose down
+```
+
+### Local Development
+
+```bash
+# Backend
 cd backend
 python -m venv venv
-
-# Windows
 venv\Scripts\activate
-# macOS/Linux
-source venv/bin/activate
-
 pip install -r requirements.txt
-
-# Set up environment
-cp .env.example .env
-# Edit .env with local values
-
-# Frontend setup
-cd frontend
-npm install
-
-# Run backend
-cd backend
+copy .env.example .env
 python -m uvicorn app.main:app --reload
 
-# Run frontend (in another terminal)
+# Frontend, in another terminal
 cd frontend
+npm install
 npm run dev
 ```
 
-## 📚 Documentation
+## Configuration
 
-- [Architecture](docs/architecture.md) - Detailed system design
-- [Detection Pipeline](docs/detection-pipeline.md) - Detection mechanisms
-- [ML Pipeline](docs/ml-pipeline.md) - Training & inference
-- [API Reference](docs/api.md) - Complete REST API
-- [Dashboard Guide](docs/dashboard.md) - UI features
-- [Security](docs/security.md) - Security considerations
-- [Datasets](docs/datasets.md) - Training data sources
-
-## 🧪 Testing
-
-```bash
-# Run all tests
-pytest
-
-# With coverage
-pytest --cov=app tests/
-
-# Specific test file
-pytest tests/test_health.py
-
-# Linting
-ruff check app/
-black --check app/
-mypy app/
-```
-
-## 🔄 Self-Learning Workflow
-
-1. **Live Detection**: System detects potential threats in real-time
-2. **Storage**: Events, requests, alerts stored with predictions
-3. **Analyst Review**: Security team reviews and labels events
-4. **Curated Training**: Approved samples added to training dataset
-5. **Model Retraining**: New model trained on curated data
-6. **Evaluation**: Metrics validated against promotion thresholds
-7. **Controlled Deployment**: Model promoted to active state
-8. **Monitoring**: Performance tracked continuously
-
-## 🎮 Demo Mode
-
-Generate synthetic attack traffic for testing:
-
-```bash
-# Seed demo data
-python -m app.scripts.seed_demo_data
-
-# This creates:
-# - Normal browsing patterns
-# - Login failures
-# - Endpoint enumeration
-# - Suspicious encodings
-# - Multi-stage attack chains
-```
-
-## 📊 Phase Completion Checklist
-
-### Phase 1: Foundation ✅
-- [x] Repository structure
-- [x] Configuration & environment
-- [x] Docker Compose setup
-- [x] FastAPI health endpoints
-- [x] Database connection
-- [x] Redis connection ready
-- [ ] Tests passing
-- [ ] Docker validation
-
-### Phase 2: Database & Models
-- [ ] Database models
-- [ ] Alembic migrations
-- [ ] Repository layer
-- [ ] Seed data
-
-### Phase 3: Reverse Proxy ✅
-- [x] HTTP proxy implementation
-- [x] Request capture
-- [x] Response capture
-- [x] Redaction logic
-
-### Phase 4: Rule-Based Detection
-- [ ] Normalization
-- [ ] Feature extraction
-- [ ] Rule engine
-- [ ] Unit tests
-
-### Phase 5: Behavioral Detection
-- [ ] Redis tracking
-- [ ] Behavioral engine
-- [ ] Rate limiting
-- [ ] Unit tests
-
-### Phase 6: ML Pipeline
-- [ ] Dataset adapters
-- [ ] Training pipelines
-- [ ] Model registry
-- [ ] Inference
-
-### Phase 7: Correlation & Risk
-- [ ] Attack-chain correlation
-- [ ] MITRE mapping
-- [ ] Risk scoring
-- [ ] Response engine
-
-### Phase 8: REST API
-- [ ] Dashboard endpoints
-- [ ] WebSocket alerts
-- [ ] Data aggregation
-
-### Phase 9-11: Frontend & Polish
-- [ ] React setup
-- [ ] Dashboard UI
-- [ ] Reports & exports
-- [ ] Final validation
-
-## ⚙️ Configuration
-
-All settings configured via environment variables (see `.env.example`):
+All backend settings are configured with environment variables. See `backend/.env.example`.
 
 ```env
-# Database
 DATABASE_URL=postgresql+asyncpg://user:pass@localhost/db
 REDIS_URL=redis://localhost:6379/0
 
-# Application
 APP_NAME=Web Attack Detection System
 APP_DEBUG=false
-SECRET_KEY=your-secret-key
+SECRET_KEY=change-me-in-production
+CORS_ORIGINS=http://localhost:5173,http://localhost:3000
 
-# Proxy
+ADMIN_USERNAME=
+ADMIN_PASSWORD_HASH=
+ACCESS_TOKEN_EXPIRE_MINUTES=30
+
 PROXY_UPSTREAM_URL=http://juice-shop:3000
 PROXY_TIMEOUT_SECONDS=30
 PROXY_MAX_FORWARD_BODY_BYTES=10485760
@@ -344,89 +217,110 @@ PROXY_CAPTURE_MAX_SIZE=1048576
 PROXY_PERSISTENCE_FAIL_OPEN=true
 FINGERPRINT_SECRET=change-me-in-production-fingerprint-secret
 
-# Detection thresholds
 BEHAVIOR_REQUEST_RATE_THRESHOLD=100
 BEHAVIOR_FAILED_AUTH_THRESHOLD=5
 RISK_HIGH_THRESHOLD=79
 
-# Features
 ENABLE_ML=true
 ENABLE_BEHAVIORAL_DETECTION=true
 ENABLE_CORRELATION=true
 ```
 
-## 🔐 Security Considerations
+Authentication is disabled until both `ADMIN_USERNAME` and `ADMIN_PASSWORD_HASH` are configured. Generate password hashes with the existing backend `hash_password` helper; do not store plaintext passwords.
 
-1. **Never log sensitive data**: Passwords, tokens, PII automatically redacted
-2. **Configurable policies**: Adapt detection to your environment
-3. **Audit logging**: All administrative actions recorded
-4. **Lab-only deployment**: Authorized testing only
-5. **Role placeholders**: Ready for RBAC implementation
-6. **Secure defaults**: Conservative detection posture
+## Testing
 
-## 🐛 Troubleshooting
+```bash
+# Backend tests and quality checks
+docker compose exec backend pytest tests -q
+docker compose exec backend ruff check app tests
+docker compose exec backend black --check app tests
+docker compose exec backend mypy app tests
+
+# Frontend checks
+cd frontend
+npm run lint
+npm run build
+```
+
+## Self-Learning Workflow
+
+1. Live detection identifies potential threats in real time.
+2. Events, requests, alerts, and predictions are stored.
+3. Analysts review and label events.
+4. Approved samples are added to curated training data.
+5. New models are trained on curated data.
+6. Metrics are validated against promotion thresholds.
+7. Approved models are promoted in a controlled flow.
+8. Performance is monitored continuously.
+
+## Demo Mode
+
+Generate synthetic traffic for testing:
+
+```bash
+python -m app.scripts.seed_demo_data
+```
+
+This creates normal browsing patterns, login failures, endpoint enumeration, suspicious encodings, and multi-stage attack chains. Demo seed data is non-production and does not represent validated real-world model performance.
+
+## Documentation
+
+- [Architecture](docs/architecture.md)
+- [Datasets](datasets/README.md)
+- [Project Status](PROJECT_STATUS.md)
+- [Final Completion Report](FINAL_COMPLETION_REPORT.md)
+
+## Security Considerations
+
+1. Passwords, tokens, cookies, API keys, and other sensitive values are redacted from captured telemetry.
+2. Administrative mutations require authentication when configured.
+3. Audit logging records administrative actions.
+4. Response policies are configurable for lab and educational use.
+5. This project is intended for authorized defensive testing only.
+6. Use real secrets and generated password hashes in deployment-specific environment files, not in committed files.
+
+## Troubleshooting
 
 ### Backend connection fails
-```bash
-# Check database
-docker-compose ps postgres
-docker-compose logs postgres
 
-# Verify connectivity
-psql -h localhost -U wads_user -d wads_db
+```bash
+docker compose ps postgres
+docker compose logs postgres
 ```
 
 ### Redis connection issues
+
 ```bash
-# Test Redis
-redis-cli ping
-docker-compose logs redis
+docker compose logs redis
+docker compose exec redis redis-cli ping
 ```
 
 ### API not responding
-```bash
-# Check backend logs
-docker-compose logs -f backend
 
-# Test health endpoint
+```bash
+docker compose logs -f backend
 curl http://localhost:8000/api/v1/health
 ```
 
-## 📈 Performance Targets
+## Performance Targets
 
-- Request latency: <10ms (detection only)
-- Throughput: >1000 req/s
-- False-positive rate: <5%
-- Alert latency: <500ms
+- Request latency: less than 10 ms for detection-only processing
+- Throughput target: more than 1000 requests per second
+- False-positive target: less than 5 percent
+- Alert latency target: less than 500 ms
 
-## 🤝 Contributing
-
-This is an academic project. For improvements:
-1. Create feature branches
-2. Add tests
-3. Update documentation
-4. Submit for review
-
-## 📖 References
+## References
 
 - [OWASP Top 10](https://owasp.org/www-project-top-ten/)
 - [MITRE ATT&CK Framework](https://attack.mitre.org/)
 - [CWE/CAPEC](https://cwe.mitre.org/)
 - [NIST Cybersecurity Framework](https://www.nist.gov/cyberframework)
 
-## ⚖️ License
+## License
 
-Educational use only. Modify as needed for your academic purposes.
+Educational use only. Modify as needed for academic purposes.
 
-## 📞 Support
+## Current Status
 
-For issues or questions:
-- Check documentation in `docs/`
-- Review troubleshooting section
-- Check application logs
-- Review test examples
-
----
-
-**Status**: ✅ Phase 3B Complete - Phase 3C Persistence Pending
-Last Updated: 2026-06-16
+See [PROJECT_STATUS.md](PROJECT_STATUS.md) for the latest validation results.

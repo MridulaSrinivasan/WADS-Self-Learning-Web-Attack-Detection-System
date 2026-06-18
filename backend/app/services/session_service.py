@@ -67,7 +67,12 @@ class SessionService:
     async def update_session(
         self, session_id_fp: str, had_error: bool = False
     ) -> Optional[SessionProfile]:
-        """Update session profile after a request."""
+        """Update session profile after a request.
+
+        Creates a new session profile if one doesn't exist,
+        otherwise updates the existing one with incremented request count
+        and updated last-seen timestamp.
+        """
         try:
             existing = await self.repository.get_by_fingerprint(session_id_fp)
             if existing:
@@ -76,7 +81,21 @@ class SessionService:
                 await self.session.flush()
                 await self.session.commit()
                 return existing
-            return None
+
+            # Create new session profile if it doesn't exist
+            new_profile = SessionProfile(
+                session_id_fingerprint=session_id_fp,
+                session_id=session_id_fp,  # Use fingerprint as fallback
+                request_count=1,
+                risk_score=0.0,
+                first_seen=datetime.utcnow(),
+                last_seen=datetime.utcnow(),
+                metadata={},
+            )
+            self.session.add(new_profile)
+            await self.session.flush()
+            await self.session.commit()
+            return new_profile
         except Exception:
             await self.session.rollback()
             return None

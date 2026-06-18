@@ -36,7 +36,7 @@ class ModelRegistryService:
                 status=status,
                 is_active=status == ModelStatus.ACTIVE,
                 description="",
-                metadata={},
+                extra_metadata={},
             )
             self.session.add(model)
             await self.session.flush()
@@ -115,7 +115,7 @@ class ModelRegistryService:
                 metric_type=metric_type,
                 dataset_size=dataset_size,
                 recorded_at=datetime.utcnow(),
-                metadata={},
+                extra_metadata={},
             )
             self.session.add(metric)
             await self.session.flush()

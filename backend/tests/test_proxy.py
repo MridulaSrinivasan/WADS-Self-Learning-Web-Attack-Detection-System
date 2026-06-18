@@ -3,10 +3,12 @@
 import pytest
 from unittest.mock import AsyncMock, patch, MagicMock
 import httpx
+from sqlalchemy import select
 
 from app.core.config import Settings
 from app.core.fingerprinting import FingerprintService
 from app.core.redaction import redact_dict, redact_headers, redact_body
+from app.models import HttpRequest, HttpResponse, SessionProfile
 from app.proxy.handler import ProxyHandler
 
 
@@ -146,6 +148,19 @@ class TestFingerprinting:
 
         assert fp_none == fp_string_null
 
+    def test_session_cookie_fingerprint_signal(self, fingerprint_service):
+        """Test cookie/auth signals are HMAC fingerprinted."""
+        ip_fp = fingerprint_service.fingerprint_ip("192.168.1.1")
+        ua_fp = fingerprint_service.fingerprint_user_agent("Firefox")
+
+        session_fp, signal_type = fingerprint_service.derive_session_fingerprint(
+            ip_fp, ua_fp, session_cookie="raw-session-cookie"
+        )
+
+        assert signal_type == "cookie"
+        assert session_fp == fingerprint_service.fingerprint("raw-session-cookie")
+        assert session_fp != "raw-session-cookie"
+
 
 class TestProxyHandler:
     """Test reverse proxy handler."""
@@ -209,6 +224,26 @@ class TestProxyHandler:
             assert body == b'{"status": "ok"}'
 
     @pytest.mark.asyncio
+    async def test_forward_request_preserves_repeated_query_and_binary_body(self, settings):
+        """Test forwarding preserves raw path/query and binary body."""
+        async_session = AsyncMock()
+        async_session.add = MagicMock()
+        handler = ProxyHandler(settings, async_session)
+
+        binary_body = b"\x89PNG\r\n\x1a\n"
+        with patch("httpx.AsyncClient.request") as mock_request:
+            mock_response = MagicMock()
+            mock_response.status_code = 201
+            mock_response.content = b"\x00\x01"
+            mock_response.headers = {"Content-Type": "application/octet-stream"}
+            mock_request.return_value = mock_response
+
+            await handler._forward_request("PUT", "/upload?a=1&a=2", {}, binary_body)
+
+            assert mock_request.call_args.kwargs["url"].endswith("/upload?a=1&a=2")
+            assert mock_request.call_args.kwargs["content"] == binary_body
+
+    @pytest.mark.asyncio
     async def test_forward_request_timeout(self, settings):
         """Test request forwarding with timeout."""
         async_session = AsyncMock()
@@ -262,6 +297,104 @@ class TestProxyHandler:
             assert async_session.commit.called
 
     @pytest.mark.asyncio
+    async def test_proxy_response_headers_remove_hop_by_hop(self, settings):
+        """Test response headers returned by proxy are safe."""
+        async_session = AsyncMock()
+        async_session.add = MagicMock()
+        handler = ProxyHandler(settings, async_session)
+
+        with patch.object(handler, "_forward_request") as mock_forward:
+            mock_forward.return_value = (
+                200,
+                b"ok",
+                {
+                    "Content-Type": "text/plain",
+                    "Connection": "keep-alive",
+                    "Transfer-Encoding": "chunked",
+                },
+            )
+
+            _, _, headers, _ = await handler.proxy_request(
+                "GET", "/api/test", {}, None, "192.168.1.1", "Test"
+            )
+
+            assert headers["Content-Type"] == "text/plain"
+            assert "Connection" not in headers
+            assert "Transfer-Encoding" not in headers
+
+    @pytest.mark.asyncio
+    async def test_proxy_response_headers_remove_decoded_entity_headers(self, settings):
+        """Test decoded proxy bodies do not keep stale encoding or length headers."""
+        async_session = AsyncMock()
+        async_session.add = MagicMock()
+        handler = ProxyHandler(settings, async_session)
+
+        with patch.object(handler, "_forward_request") as mock_forward:
+            mock_forward.return_value = (
+                200,
+                b"decoded upstream body",
+                {
+                    "Content-Type": "text/html",
+                    "Content-Encoding": "gzip",
+                    "Content-Length": "128",
+                },
+            )
+
+            _, body, headers, _ = await handler.proxy_request(
+                "GET", "/", {}, None, "192.168.1.1", "Test"
+            )
+
+            assert body == b"decoded upstream body"
+            assert headers["Content-Type"] == "text/html"
+            assert "Content-Encoding" not in headers
+            assert "Content-Length" not in headers
+
+    @pytest.mark.asyncio
+    async def test_proxy_persists_request_response_and_session(self, settings, db_session):
+        """Test safe telemetry persistence links request, response, and session."""
+        handler = ProxyHandler(settings, db_session)
+
+        with patch.object(handler, "_forward_request") as mock_forward:
+            mock_forward.return_value = (
+                404,
+                b'{"token": "secret-response-token", "ok": false}',
+                {"Content-Type": "application/json", "Connection": "close"},
+            )
+
+            status, _, _, metadata = await handler.proxy_request(
+                "POST",
+                "/api/login?password=secret&item=1&item=2",
+                {
+                    "Content-Type": "application/json",
+                    "Authorization": "Bearer secret-token",
+                    "Cookie": "session=raw-cookie",
+                    "User-Agent": "Test",
+                },
+                b'{"password": "secret", "nested": [{"api_key": "key"}]}',
+                "192.168.1.1",
+                "Test",
+            )
+
+        request = (await db_session.execute(select(HttpRequest))).scalars().one()
+        response = (await db_session.execute(select(HttpResponse))).scalars().one()
+        profile = (await db_session.execute(select(SessionProfile))).scalars().one()
+
+        assert status == 404
+        assert response.request_id == request.id
+        assert profile.session_id_fingerprint == request.session_id
+        assert profile.request_count == 1
+        assert profile.error_count == 1
+        assert "secret" not in request.path
+        assert "secret" not in request.url
+        assert "password=%5BREDACTED%5D" in request.path
+        assert metadata["request_headers"]["Authorization"] == "[REDACTED]"
+        assert metadata["request_headers"]["Cookie"] == "[REDACTED]"
+        assert metadata["query_params"]["password"] == "[REDACTED]"
+        assert "secret" not in str(request.extra_metadata)
+        assert "secret-token" not in str(request.extra_metadata)
+        assert "raw-cookie" not in str(request.extra_metadata)
+
+    @pytest.mark.asyncio
     async def test_proxy_request_handles_errors_gracefully(self, settings):
         """Test proxy handles persistence errors gracefully."""
         async_session = AsyncMock()
@@ -285,6 +418,23 @@ class TestProxyHandler:
             # Should still return response even if persistence fails
             assert status == 200
             assert async_session.rollback.called
+
+    @pytest.mark.asyncio
+    async def test_proxy_persistence_fail_closed_raises(self, settings):
+        """Test persistence errors raise when fail-open is disabled."""
+        settings.proxy_persistence_fail_open = False
+        async_session = AsyncMock()
+        async_session.add = MagicMock()
+        async_session.commit.side_effect = RuntimeError("DB Error")
+        handler = ProxyHandler(settings, async_session)
+
+        with patch.object(handler, "_forward_request") as mock_forward:
+            mock_forward.return_value = (200, b"response", {})
+
+            with pytest.raises(RuntimeError):
+                await handler.proxy_request("GET", "/api/test", {}, None, "192.168.1.1", "Test")
+
+        assert async_session.rollback.called
 
     @pytest.mark.asyncio
     async def test_proxy_status_codes(self, settings):
@@ -516,3 +666,18 @@ class TestRedactionAdvanced:
         assert "username=admin" in redacted
         assert "password=%5BREDACTED%5D" in redacted
         assert "other=value" in redacted
+
+    def test_redact_malformed_json_and_jwt(self):
+        """Test sensitive values are redacted from malformed text."""
+        body = (
+            b'{"password":"secret", "jwt": '
+            b"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.payloadpayload.sigsignature"
+        )
+        redacted = redact_body(body, content_type="application/json")
+        assert "secret" not in redacted
+        assert "eyJhbGci" not in redacted
+        assert "[REDACTED]" in redacted
+
+    def test_binary_body_not_text_captured(self):
+        """Test binary bodies are not converted into persisted text."""
+        assert redact_body(b"\x00\x01\x02\x03", content_type="application/octet-stream") is None

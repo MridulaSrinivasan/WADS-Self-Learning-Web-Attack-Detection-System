@@ -5,7 +5,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from .api.routes import health, proxy
+from .api.routes import health, proxy, v1
 from .core.config import get_settings
 from .db import init_db, close_db
 
@@ -58,6 +58,10 @@ def create_app() -> FastAPI:
         proxy.router,
         prefix="/api",
     )
+    app.include_router(
+        v1.router,
+        prefix=f"/api/{settings.api_version}",
+    )
 
     # Root endpoint
     @app.get("/")
@@ -84,4 +88,5 @@ if __name__ == "__main__":
         host="0.0.0.0",
         port=8000,
         reload=settings.app_debug,
+        access_log=False,
     )

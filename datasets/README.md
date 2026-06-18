@@ -1,63 +1,64 @@
-"""Datasets README"""
-
 # Training Datasets
 
-This directory contains datasets for training and evaluating ML models.
+This project keeps model families separate by feature domain:
 
-## Structure
+- CSIC 2010 trains HTTP request classifiers.
+- CICIDS2017 trains network/behavior flow classifiers.
+- Isolation Forest models are trained separately where a normal class is available.
 
-- `raw/` - Original dataset files
-- `processed/` - Cleaned and processed datasets ready for training
+Do not combine CSIC HTTP features and CICIDS flow features into one model.
 
-## Supported Datasets
+## Current Raw Files
 
-### 1. CSIC 2010 HTTP Dataset
-- Source: http://www.isi.si/csic/data/
-- Includes: HTTP requests with labeled attacks
-- Format: Plain HTTP logs
+The current workspace contains:
 
-### 2. CICIDS2017 Dataset
-- Source: https://www.unb.ca/cic/datasets/ids-2017.html
-- Includes: Network flows with attack labels
-- Format: CSV
+- `datasets/raw/csic2010.csv`
+- `datasets/raw/cicids2017.csv`
 
-### 3. Application-Native Logs
-- Source: System HTTP request logs
-- Format: JSON/CSV
+The ML discovery code also supports nested layouts such as:
 
-## Placement
+- `datasets/raw/csic2010/*.csv`
+- `datasets/raw/cicids2017/*.csv`
+- CICIDS filenames containing `WorkingHours` or `ISCX`
 
-```
-datasets/
-├── raw/
-│   ├── CSIC2010/
-│   │   ├── normalRequests.txt
-│   │   └── loggedInUsers/
-│   ├── CICIDS2017/
-│   │   ├── Monday-WorkingHours.pcap_ISCX.csv
-│   │   └── ...other days...
-│   └── app_requests.jsonl
-└── processed/
-    ├── csic_2010_processed.pkl
-    ├── cicids2017_processed.pkl
-    └── combined_processed.pkl
-```
+## Pipeline Behavior
 
-## Feature Compatibility
+The retraining command:
 
-**Note**: CSIC2010 and app logs use HTTP-level features, while CICIDS2017 uses network-flow features. Models trained on one dataset type may not perform well on another. We maintain separate model families for each dataset type.
+1. Discovers actual dataset filenames.
+2. Parses labels and normalizes class mappings.
+3. Handles invalid values, NaN, infinite values, duplicate columns, and duplicate rows.
+4. Keeps CSIC and CICIDS feature spaces separate.
+5. Uses reproducible train/validation/test splits.
+6. Applies preprocessing and feature selection in sklearn pipelines.
+7. Trains Random Forest and XGBoost classifiers.
+8. Trains Isolation Forest when a suitable normal class is present.
+9. Saves artifacts, metrics, feature lists, class mappings, dataset fingerprints, and registry entries.
 
-## Processing
+Metrics are saved only from real dataset rows. If files are missing or invalid, the command reports the exact dataset/files and does not claim a trained model.
 
-Run dataset processing in Phase 6:
+## Retraining
+
+From `backend/`:
 
 ```bash
-python -m app.ml.datasets.processor
+python -m app.ml.train --raw-dir ../datasets/raw --models-dir ../models
 ```
 
-This will:
-1. Validate format
-2. Normalize features
-3. Handle missing values
-4. Create train/val/test splits
-5. Save processed files
+For quick validation on real rows without full-dataset benchmarking:
+
+```bash
+python -m app.ml.train --raw-dir ../datasets/raw --models-dir ../models --max-rows 5000
+```
+
+`--max-rows` performs a class-aware bounded sample from real files. Treat those metrics as pipeline validation metrics, not final full-dataset results.
+
+Use `--promote-best` to mark the best F1 candidate active in the local registry after training.
+
+## Final Validation Note
+
+Last validated: 2026-06-17.
+
+The real-data training registry currently contains candidate artifacts from bounded validation runs. These candidates are not active by default. The live database demo model row is inactive, and demo seeding does not create fabricated model metrics.
+
+Dashboard model metrics should only be treated as real when they come from saved evaluation metadata for an actual trained artifact or from persisted `model_metric` rows created by a real training/promotion flow.

@@ -110,7 +110,10 @@ async def test_create_session_profile(db_session):
         session_id_fingerprint="session_fp_123",
         session_id="session_123",
         request_count=10,
+        error_count=2,
+        anomaly_score=15.5,
         risk_score=45.0,
+        is_blocked=True,
         first_seen=datetime.utcnow(),
         last_seen=datetime.utcnow(),
     )
@@ -119,6 +122,9 @@ async def test_create_session_profile(db_session):
 
     assert profile.session_id_fingerprint == "session_fp_123"
     assert profile.request_count == 10
+    assert profile.error_count == 2
+    assert profile.anomaly_score == 15.5
+    assert profile.is_blocked is True
 
 
 @pytest.mark.asyncio
