@@ -32,6 +32,9 @@ export type TrafficRequest = {
   source_ip_fingerprint: string
   user_agent_fingerprint: string
   risk_score: number
+  request_risk_score?: number
+  session_risk_score?: number
+  entity_risk_score?: number
   is_blocked: boolean
   timestamp: string
   metadata?: Record<string, unknown>

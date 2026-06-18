@@ -58,6 +58,10 @@ class ResponseContext:
     source_fingerprint: str
     path: str
     risk_score: float
+    request_risk_score: float = 0.0
+    session_risk_score: float = 0.0
+    entity_risk_score: float = 0.0
+    categories: tuple[str, ...] = ()
     source_hint: Optional[str] = None
     severity: str = "low"
     reason: str = "policy evaluation"
@@ -161,6 +165,10 @@ class DefensiveResponseService:
             details={
                 "path": context.path,
                 "risk_score": context.risk_score,
+                "request_risk_score": context.request_risk_score or context.risk_score,
+                "session_risk_score": context.session_risk_score,
+                "entity_risk_score": context.entity_risk_score,
+                "categories": list(context.categories),
                 "default_mode": self.default_mode.value,
             },
         )
@@ -217,15 +225,39 @@ class DefensiveResponseService:
         if mode == ResponseMode.RATE_LIMIT:
             return (
                 ResponseMode.RATE_LIMIT
-                if context.risk_score >= self.block_threshold
+                if self._threshold_reached(context)
                 else ResponseMode.CREATE_ALERT
             )
-        if mode in {ResponseMode.TEMPORARY_BLOCK, ResponseMode.STRICT}:
+        if mode == ResponseMode.TEMPORARY_BLOCK:
             critical = self.critical_override and context.severity.lower() == "critical"
-            if self.block_enabled and (critical or context.risk_score >= self.block_threshold):
+            if self.block_enabled and (critical or self._threshold_reached(context)):
+                return ResponseMode.TEMP_SOURCE_BLOCK
+            return ResponseMode.CREATE_ALERT if context.risk_score > 0 else ResponseMode.MONITOR
+        if mode == ResponseMode.STRICT:
+            critical = self.critical_override and context.severity.lower() == "critical"
+            strict_category = any(
+                category in {"xss", "sql_injection", "command_injection", "path_traversal"}
+                for category in context.categories
+            )
+            if self.block_enabled and (
+                critical or strict_category or self._threshold_reached(context)
+            ):
                 return ResponseMode.TEMP_SOURCE_BLOCK
             return ResponseMode.CREATE_ALERT if context.risk_score > 0 else ResponseMode.MONITOR
         return mode
+
+    def _threshold_reached(self, context: ResponseContext) -> bool:
+        qualified_session_risk = (
+            context.session_risk_score
+            if context.categories
+            or context.severity.lower() in {"medium", "high", "critical"}
+            or context.path.startswith(("/login", "/api/login", "/admin"))
+            else 0.0
+        )
+        return (
+            max(context.request_risk_score or context.risk_score, qualified_session_risk)
+            >= self.block_threshold
+        )
 
     def _must_not_block(self, context: ResponseContext, entity_fp: str) -> bool:
         path = context.path.lower()

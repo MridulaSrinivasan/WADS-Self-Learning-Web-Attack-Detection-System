@@ -2,6 +2,36 @@
 
 Last updated: 2026-06-19
 
+## 2026-06-19 Request Risk Separation and Enforcement Fix
+
+Fixed request/session/entity risk separation for live proxy traffic. `HttpRequest.risk_score` now represents the current request risk used by Live Traffic, while `request_risk_score`, `session_risk_score`, and `entity_risk_score` are also persisted separately in request metadata and exposed by the traffic API. Session and entity risk still accumulate historical activity, but they no longer overwrite harmless current-request rows such as static assets and normal searches.
+
+Response policy evaluation now uses the current request risk plus qualified session risk only for suspicious or sensitive current requests. Static assets do not inherit malicious decisions from earlier session activity. `monitor_only` allows while preserving alerts/actions, `temporary_block` blocks at threshold, `strict` blocks configured critical/sensitive categories, critical override works, and allow-list checks are still honored.
+
+Validation results:
+
+- Local backend Ruff: passed.
+- Local backend Black: passed, 78 files unchanged.
+- Local backend MyPy: passed, no issues in 78 source files.
+- Local backend Pytest: passed, 122 tests.
+- Frontend build: passed; Vite reported the existing non-failing chunk-size warning.
+- `docker compose up -d --build`: passed.
+- Docker backend Ruff: passed.
+- Docker backend Black: passed, 78 files unchanged.
+- Docker backend MyPy: passed, no issues in 78 source files.
+- Docker backend Pytest: passed, 122 tests.
+
+Live browser/proxy verification:
+
+- After failed logins elevated the session, normal product search request risk was `2.33` while its session risk was `38.6`.
+- Proxied JavaScript request risk was `2.95`.
+- Proxied SVG request risk was `3.26`.
+- XSS search request risk was `64.25`.
+- SQL injection search request risk was `84.5`.
+- Session page risk remained separate at `84.5`.
+- Strict mode returned safe `403` JSON for XSS and SQLi with `error`, `request_id`, `decision`, and `mode`.
+- Runtime response settings were restored afterward to `response_mode=monitor_only`, `block_enabled=false`, `block_threshold=80`, `critical_override=true`, and `temporary_block_minutes=30`.
+
 ## 2026-06-19 Local Demo Shop Upstream
 
 Added `demo-shop`, a local Dockerized FastAPI plus React/TypeScript shopping application for WADS demonstrations. The app runs internally on port `3001`, is connected to the existing Compose network, and is not exposed directly on the host. Docker Compose now configures the WADS backend with `PROXY_UPSTREAM_URL=http://demo-shop:3001` and waits for the `demo-shop` healthcheck before starting the backend.

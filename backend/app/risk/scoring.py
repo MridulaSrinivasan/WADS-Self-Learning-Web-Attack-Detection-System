@@ -59,16 +59,32 @@ class RiskScorer:
             )
 
         endpoint_component = 15.0 if self._is_sensitive_endpoint(features.normalized_path) else 0.0
-        repeated_failure_component = min(features.auth_failure_count * 4.0, 20.0)
         repeated_attack_component = min(max(len(findings) - 1, 0) * 8.0, 20.0)
-        chain_component = min(features.sensitive_sequence_count * 8.0, 20.0)
         ml_component = min(max(features.ml_score or 0.0, 0.0), 100.0)
+
+        has_current_detection = bool(findings)
+        has_current_auth_failure = features.response_status in (
+            401,
+            403,
+        ) and self._is_sensitive_endpoint(features.normalized_path)
+        has_current_sensitive_context = self._is_sensitive_endpoint(features.normalized_path)
+        behavior_component = behavior.anomaly_score * 0.22
+        if not has_current_detection and not has_current_auth_failure:
+            behavior_component = min(behavior_component, 5.0)
+        repeated_failure_component = (
+            min(features.auth_failure_count * 4.0, 20.0) if has_current_auth_failure else 0.0
+        )
+        chain_component = (
+            min(features.sensitive_sequence_count * 8.0, 20.0)
+            if has_current_detection or has_current_sensitive_context
+            else 0.0
+        )
 
         components = {
             "rule_score": rule_component * 0.55,
-            "behavior_score": behavior.anomaly_score * 0.22,
-            "session_history": min(features.previous_risk, 100.0) * 0.12,
-            "entity_history": min(entity_history, 100.0) * 0.08,
+            "behavior_score": behavior_component,
+            "session_history": 0.0,
+            "entity_history": 0.0,
             "endpoint_sensitivity": endpoint_component,
             "repeated_failures": repeated_failure_component,
             "repeated_attacks": repeated_attack_component,

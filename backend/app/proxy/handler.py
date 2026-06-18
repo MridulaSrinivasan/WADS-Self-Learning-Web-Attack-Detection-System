@@ -19,7 +19,7 @@ from app.correlation import AttackChainCorrelator, CorrelationInput
 from app.detection.behavior import BehaviorSnapshot, BehaviorTracker
 from app.detection.features import build_normalized_features
 from app.detection.service import DetectionService
-from app.models import Alert, ResponseActionLog, SecurityEvent, SystemSetting
+from app.models import Alert, EntityRisk, ResponseActionLog, SecurityEvent, SystemSetting
 from app.response import DefensiveResponseService, ResponseContext, ResponseDecision, ResponseMode
 from app.websocket.manager import websocket_manager
 
@@ -332,6 +332,10 @@ class ProxyHandler:
             "processing_duration_ms": duration * 1000,
             "response_status": None,
             "status_label": "pending",
+            "request_risk_score": 0.0,
+            "session_risk_score": 0.0,
+            "entity_risk_score": 0.0,
+            "decision_reason": "pending",
             "forwarded": False,
             "decision": "pending",
             "is_oversized": is_oversized_capture,
@@ -455,6 +459,19 @@ class ProxyHandler:
                 response_headers_dict = {"content-type": "application/json"}
             finally:
                 duration = time.time() - start_time
+
+            if isinstance(self.session, AsyncSession) and decision is None and status_code >= 400:
+                await self._run_live_security_pipeline(
+                    request_id=request_id,
+                    method=method,
+                    path=safe_path,
+                    client_ip=client_ip,
+                    request_metadata=request_metadata,
+                    status_code=status_code,
+                    session_fp=session_fp,
+                    ip_fp=ip_fp,
+                    ua_fp=ua_fp,
+                )
 
             await self._persist_final_response(
                 request_id=request_id,
@@ -622,6 +639,27 @@ class ProxyHandler:
             features,
             behavior,
         )
+        profile_after = await self.session.scalar(
+            select(SessionProfile).where(SessionProfile.session_id_fingerprint == session_fp)
+        )
+        entity_after = await self.session.scalar(
+            select(EntityRisk).where(EntityRisk.entity_fingerprint == ip_fp)
+        )
+        session_risk = (
+            float(profile_after.risk_score) if isinstance(profile_after, SessionProfile) else 0.0
+        )
+        entity_risk = (
+            float(entity_after.risk_score) if isinstance(entity_after, EntityRisk) else 0.0
+        )
+        request_metadata.update(
+            {
+                "request_risk_score": risk.score,
+                "session_risk_score": session_risk,
+                "entity_risk_score": entity_risk,
+                "risk_components": risk.components,
+                "detection_categories": [finding.category for finding in findings],
+            }
+        )
 
         if not findings and risk.score <= 0:
             return None
@@ -690,6 +728,10 @@ class ProxyHandler:
 
         policy = await self._response_policy_settings()
         severity = self._max_finding_severity([finding.severity for finding in findings])
+        effective_policy_risk = max(
+            risk.score,
+            session_risk if findings or severity.lower() in {"medium", "high", "critical"} else 0.0,
+        )
         decision = await DefensiveResponseService(
             self.session,
             default_mode=ResponseMode(str(policy["response_mode"])),
@@ -703,11 +745,16 @@ class ProxyHandler:
                 source_fingerprint=ip_fp,
                 source_hint=client_ip,
                 path=features.normalized_path,
-                risk_score=risk.score,
+                risk_score=effective_policy_risk,
+                request_risk_score=risk.score,
+                session_risk_score=session_risk,
+                entity_risk_score=entity_risk,
+                categories=tuple(finding.category for finding in findings),
                 severity=severity,
                 reason="live detection policy evaluation",
             )
         )
+        request_metadata["decision_reason"] = decision.reason
         action = (
             (
                 await self.session.execute(
@@ -767,16 +814,19 @@ class ProxyHandler:
                 "processing_duration_ms": duration_ms,
                 "response_status": status_code,
                 "status_label": status_code,
+                "request_risk_score": float(http_request.risk_score),
                 "forwarded": decision == "allowed" and status_code not in (502, 504, 413),
                 "decision": decision,
             }
         )
-        http_request.extra_metadata = dict(request_metadata)
-        flag_modified(http_request, "extra_metadata")
-        http_request.is_blocked = decision == "blocked"
         session_profile = await self.session.scalar(
             select(SessionProfile).where(
                 SessionProfile.session_id_fingerprint == http_request.session_id
+            )
+        )
+        entity_risk = await self.session.scalar(
+            select(EntityRisk).where(
+                EntityRisk.entity_fingerprint == http_request.source_ip_fingerprint
             )
         )
         if isinstance(session_profile, SessionProfile):
@@ -784,6 +834,12 @@ class ProxyHandler:
                 session_profile.error_count += 1
             session_profile.is_blocked = session_profile.is_blocked or decision == "blocked"
             session_profile.last_seen = datetime.utcnow()
+            request_metadata["session_risk_score"] = float(session_profile.risk_score)
+        if isinstance(entity_risk, EntityRisk):
+            request_metadata["entity_risk_score"] = float(entity_risk.risk_score)
+        http_request.extra_metadata = dict(request_metadata)
+        flag_modified(http_request, "extra_metadata")
+        http_request.is_blocked = decision == "blocked"
         self.session.add(
             HttpResponse(
                 request_id=request_id,

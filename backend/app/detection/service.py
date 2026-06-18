@@ -106,7 +106,7 @@ class DetectionService:
 
             request = await self.session.get(HttpRequest, features.request_id)
             if isinstance(request, HttpRequest):
-                request.risk_score = max(request.risk_score, risk.score)
+                request.risk_score = risk.score
                 request.is_blocked = request.is_blocked or risk.score >= 90.0
 
             await self._update_session_risk(features, behavior, risk)
@@ -130,7 +130,12 @@ class DetectionService:
             )
         )
         if isinstance(profile, SessionProfile):
-            profile.risk_score = max(profile.risk_score, risk.score)
+            profile.risk_score = max(
+                profile.risk_score,
+                risk.score,
+                min(profile.risk_score + behavior.auth_failure_count * 2.0, 100.0),
+                min(profile.risk_score + behavior.sensitive_sequence_count * 3.0, 100.0),
+            )
             profile.anomaly_score = max(profile.anomaly_score, behavior.anomaly_score)
             profile.is_blocked = profile.is_blocked or risk.score >= 90.0
             profile.last_seen = now

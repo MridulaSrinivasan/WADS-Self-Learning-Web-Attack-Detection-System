@@ -392,7 +392,7 @@ function LiveTraffic({ query, paused, setPaused, events }: { query: string; paus
     { key: 'size', header: 'Size', render: (row) => `${row.metadata?.body_size ?? 0}` },
     { key: 'session', header: 'Session', render: (row) => short(row.session_id) },
     { key: 'source', header: 'Source', render: (row) => short(row.source_ip_fingerprint) },
-    { key: 'risk', header: 'Risk', render: (row) => <RiskBadge value={row.risk_score} /> },
+    { key: 'risk', header: 'Request risk', render: (row) => <RiskBadge value={row.request_risk_score ?? row.risk_score} /> },
     { key: 'decision', header: 'Decision', render: (row) => <Badge tone={(row.decision ?? (row.is_blocked ? 'blocked' : 'allowed')) === 'blocked' ? 'bad' : 'good'}>{row.decision ?? (row.is_blocked ? 'blocked' : 'allowed')}</Badge> },
   ]
   return (
