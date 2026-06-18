@@ -1,6 +1,8 @@
 """Tests for reverse proxy functionality."""
 
+import gzip
 import pytest
+import zlib
 from unittest.mock import AsyncMock, patch, MagicMock
 import httpx
 from sqlalchemy import select
@@ -8,7 +10,18 @@ from sqlalchemy import select
 from app.core.config import Settings
 from app.core.fingerprinting import FingerprintService
 from app.core.redaction import redact_dict, redact_headers, redact_body
-from app.models import HttpRequest, HttpResponse, SessionProfile
+from app.models import (
+    Alert,
+    AttackChain,
+    AttackChainStage,
+    EntityRisk,
+    HttpRequest,
+    HttpResponse,
+    ResponseActionLog,
+    SecurityEvent,
+    SessionProfile,
+    SystemSetting,
+)
 from app.proxy.handler import ProxyHandler
 
 
@@ -224,6 +237,128 @@ class TestProxyHandler:
             assert body == b'{"status": "ok"}'
 
     @pytest.mark.asyncio
+    async def test_forward_request_returns_decoded_gzip_html_without_stale_headers(self, settings):
+        """Gzip HTML is returned as normal bytes without stale encoding metadata."""
+        async_session = AsyncMock()
+        async_session.add = MagicMock()
+        handler = ProxyHandler(settings, async_session)
+        html = b"<!doctype html><html><body>Juice Shop</body></html>"
+
+        with patch("httpx.AsyncClient.request") as mock_request:
+            mock_response = MagicMock()
+            mock_response.status_code = 200
+            mock_response.content = gzip.compress(html)
+            mock_response.headers = {
+                "Content-Type": "text/html; charset=utf-8",
+                "Content-Encoding": "gzip",
+                "Content-Length": "999",
+                "Transfer-Encoding": "chunked",
+                "Connection": "keep-alive",
+                "Set-Cookie": "token=abc; Path=/; HttpOnly",
+            }
+            mock_request.return_value = mock_response
+
+            status, body, response_headers = await handler._forward_request("GET", "/", {}, None)
+
+            assert status == 200
+            assert body == html
+            assert response_headers["Content-Type"] == "text/html; charset=utf-8"
+            assert response_headers["Set-Cookie"] == "token=abc; Path=/; HttpOnly"
+            assert "Content-Encoding" not in response_headers
+            assert "Content-Length" not in response_headers
+            assert "Transfer-Encoding" not in response_headers
+            assert "Connection" not in response_headers
+
+    @pytest.mark.asyncio
+    async def test_forward_request_returns_decoded_deflate_json(self, settings):
+        """Deflate JSON is decoded without text coercion or stale length."""
+        async_session = AsyncMock()
+        async_session.add = MagicMock()
+        handler = ProxyHandler(settings, async_session)
+        payload = b'{"status":"ok"}'
+
+        with patch("httpx.AsyncClient.request") as mock_request:
+            mock_response = MagicMock()
+            mock_response.status_code = 200
+            mock_response.content = zlib.compress(payload)
+            mock_response.headers = {
+                "Content-Type": "application/json",
+                "Content-Encoding": "deflate",
+                "Content-Length": "999",
+            }
+            mock_request.return_value = mock_response
+
+            status, body, response_headers = await handler._forward_request("GET", "/api", {}, None)
+
+            assert status == 200
+            assert body == payload
+            assert response_headers["Content-Type"] == "application/json"
+            assert "Content-Encoding" not in response_headers
+            assert "Content-Length" not in response_headers
+
+    def test_normalize_upstream_response_keeps_binary_image_bytes(self, settings):
+        """Binary images are not decoded as UTF-8 or otherwise altered."""
+        async_session = AsyncMock()
+        async_session.add = MagicMock()
+        handler = ProxyHandler(settings, async_session)
+        image = b"\x89PNG\r\n\x1a\n\x00\x00binary"
+
+        body, response_headers = handler._normalize_upstream_response(
+            image,
+            {
+                "Content-Type": "image/png",
+                "Content-Length": "17",
+                "Transfer-Encoding": "chunked",
+            },
+        )
+
+        assert body == image
+        assert response_headers == {"Content-Type": "image/png"}
+
+    def test_normalize_upstream_response_handles_static_assets(self, settings):
+        """JavaScript and CSS bytes keep content type and lose stale length."""
+        async_session = AsyncMock()
+        async_session.add = MagicMock()
+        handler = ProxyHandler(settings, async_session)
+
+        js_body, js_headers = handler._normalize_upstream_response(
+            b"console.log('ok')",
+            {"Content-Type": "application/javascript", "Content-Length": "17"},
+        )
+        css_body, css_headers = handler._normalize_upstream_response(
+            b"body{color:#111}",
+            {"Content-Type": "text/css", "Content-Length": "15"},
+        )
+
+        assert js_body == b"console.log('ok')"
+        assert js_headers == {"Content-Type": "application/javascript"}
+        assert css_body == b"body{color:#111}"
+        assert css_headers == {"Content-Type": "text/css"}
+
+    def test_normalize_upstream_response_handles_brotli_header_safely(self, settings):
+        """Brotli responses are decoded when supported or left encoded for browsers."""
+        async_session = AsyncMock()
+        async_session.add = MagicMock()
+        handler = ProxyHandler(settings, async_session)
+        encoded_body = b"\x8b\x03\x80placeholder-br"
+
+        body, response_headers = handler._normalize_upstream_response(
+            encoded_body,
+            {
+                "Content-Type": "text/html; charset=utf-8",
+                "Content-Encoding": "br",
+                "Content-Length": "19",
+            },
+        )
+
+        if body == encoded_body:
+            assert response_headers["Content-Encoding"] == "br"
+        else:
+            assert "Content-Encoding" not in response_headers
+        assert response_headers["Content-Type"] == "text/html; charset=utf-8"
+        assert "Content-Length" not in response_headers
+
+    @pytest.mark.asyncio
     async def test_forward_request_preserves_repeated_query_and_binary_body(self, settings):
         """Test forwarding preserves raw path/query and binary body."""
         async_session = AsyncMock()
@@ -393,6 +528,229 @@ class TestProxyHandler:
         assert "secret" not in str(request.extra_metadata)
         assert "secret-token" not in str(request.extra_metadata)
         assert "raw-cookie" not in str(request.extra_metadata)
+
+    @pytest.mark.asyncio
+    async def test_proxy_suspicious_sequence_creates_live_security_outputs(
+        self, settings, db_session, monkeypatch
+    ):
+        """Suspicious proxied traffic drives detection, risk, alerts, chains, actions, and WS."""
+        captured_events = []
+
+        async def capture_event(event_type, data):
+            captured_events.append((event_type, data))
+
+        monkeypatch.setattr("app.proxy.handler.websocket_manager.broadcast", capture_event)
+        handler = ProxyHandler(settings, db_session)
+
+        with patch.object(handler, "_forward_request") as mock_forward:
+            mock_forward.side_effect = [
+                (404, b"missing", {"Content-Type": "text/plain"}),
+                (200, b"ok", {"Content-Type": "text/plain"}),
+                (200, b"ok", {"Content-Type": "text/plain"}),
+            ]
+
+            await handler.proxy_request(
+                "GET",
+                "/admin?password=secret-marker",
+                {"User-Agent": "Test", "Cookie": "session=shared-session"},
+                None,
+                "203.0.113.10",
+                "Test",
+            )
+            await handler.proxy_request(
+                "GET",
+                "/search?q=' union select password from users",
+                {"User-Agent": "Test", "Cookie": "session=shared-session"},
+                None,
+                "203.0.113.10",
+                "Test",
+            )
+            await handler.proxy_request(
+                "POST",
+                "/comment?q=<script>alert(1)</script>",
+                {"User-Agent": "Test", "Cookie": "session=shared-session"},
+                b'{"password": "secret-marker", "comment": "<script>alert(1)</script>"}',
+                "203.0.113.10",
+                "Test",
+            )
+
+        requests = (await db_session.execute(select(HttpRequest))).scalars().all()
+        responses = (await db_session.execute(select(HttpResponse))).scalars().all()
+        security_events = (await db_session.execute(select(SecurityEvent))).scalars().all()
+        alerts = (await db_session.execute(select(Alert))).scalars().all()
+        chains = (await db_session.execute(select(AttackChain))).scalars().all()
+        stages = (await db_session.execute(select(AttackChainStage))).scalars().all()
+        sessions = (await db_session.execute(select(SessionProfile))).scalars().all()
+        entities = (await db_session.execute(select(EntityRisk))).scalars().all()
+        actions = (await db_session.execute(select(ResponseActionLog))).scalars().all()
+        event_types = {event_type for event_type, _ in captured_events}
+
+        assert len(requests) == 3
+        assert [response.status_code for response in responses] == [404, 200, 200]
+        assert all(request.extra_metadata["response_status"] in {200, 404} for request in requests)
+        assert security_events
+        assert alerts
+        assert chains
+        assert stages
+        assert sessions[0].risk_score > 0
+        assert entities[0].risk_score > 0
+        assert actions
+        assert {
+            "traffic_created",
+            "alert_created",
+            "risk_updated",
+            "attack_chain_updated",
+            "response_action_created",
+        }.issubset(event_types)
+        persisted_text = f"{requests!r} {security_events!r} {alerts!r}"
+        assert "secret-marker" not in persisted_text
+
+    @pytest.mark.asyncio
+    async def test_proxy_blocks_before_forward_in_temporary_block_mode(self, settings, db_session):
+        """Risk above threshold in temporary_block mode returns 403 without forwarding."""
+        db_session.add_all(
+            [
+                SystemSetting(
+                    key="response_mode",
+                    value="temporary_block",
+                    description="Response mode",
+                    extra_metadata={},
+                ),
+                SystemSetting(
+                    key="block_enabled",
+                    value="true",
+                    description="Enable blocking",
+                    extra_metadata={},
+                ),
+                SystemSetting(
+                    key="block_threshold",
+                    value="80",
+                    description="Threshold",
+                    extra_metadata={},
+                ),
+            ]
+        )
+        await db_session.commit()
+        handler = ProxyHandler(settings, db_session)
+
+        with patch.object(handler, "_forward_request") as mock_forward:
+            status, body, _, metadata = await handler.proxy_request(
+                "GET",
+                "/rest/products/search?q=' union select password from users",
+                {"User-Agent": "Test", "X-Forwarded-For": "203.0.113.80"},
+                None,
+                "203.0.113.80",
+                "Test",
+            )
+
+        request = (await db_session.execute(select(HttpRequest))).scalars().one()
+        response = (await db_session.execute(select(HttpResponse))).scalars().one()
+        action = (await db_session.execute(select(ResponseActionLog))).scalars().one()
+
+        assert status == 403
+        assert b'"decision": "blocked"' in body
+        assert metadata["decision"] == "blocked"
+        assert request.is_blocked is True
+        assert request.extra_metadata["decision"] == "blocked"
+        assert response.status_code == 403
+        assert action.action_type.value == "TEMP_BLOCK_SOURCE"
+        mock_forward.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_proxy_strict_critical_override_blocks_below_threshold(
+        self, settings, db_session
+    ):
+        """Strict mode blocks critical SQLi below threshold when override is enabled."""
+        db_session.add_all(
+            [
+                SystemSetting(
+                    key="response_mode",
+                    value="strict",
+                    description="Response mode",
+                    extra_metadata={},
+                ),
+                SystemSetting(
+                    key="block_enabled",
+                    value="true",
+                    description="Enable blocking",
+                    extra_metadata={},
+                ),
+                SystemSetting(
+                    key="block_threshold",
+                    value="95",
+                    description="Threshold",
+                    extra_metadata={},
+                ),
+                SystemSetting(
+                    key="critical_override",
+                    value="true",
+                    description="Critical override",
+                    extra_metadata={},
+                ),
+            ]
+        )
+        await db_session.commit()
+        handler = ProxyHandler(settings, db_session)
+
+        with patch.object(handler, "_forward_request") as mock_forward:
+            status, _, _, _ = await handler.proxy_request(
+                "GET",
+                "/rest/products/search?q=' union select password from users",
+                {"User-Agent": "Test", "X-Forwarded-For": "203.0.113.81"},
+                None,
+                "203.0.113.81",
+                "Test",
+            )
+
+        assert status == 403
+        mock_forward.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_proxy_strict_blocks_xss_at_configured_threshold(self, settings, db_session):
+        """Strict mode blocks high-risk XSS when it reaches the configured threshold."""
+        db_session.add_all(
+            [
+                SystemSetting(
+                    key="response_mode",
+                    value="strict",
+                    description="Response mode",
+                    extra_metadata={},
+                ),
+                SystemSetting(
+                    key="block_enabled",
+                    value="true",
+                    description="Enable blocking",
+                    extra_metadata={},
+                ),
+                SystemSetting(
+                    key="block_threshold",
+                    value="60",
+                    description="Threshold",
+                    extra_metadata={},
+                ),
+                SystemSetting(
+                    key="critical_override",
+                    value="true",
+                    description="Critical override",
+                    extra_metadata={},
+                ),
+            ]
+        )
+        await db_session.commit()
+        handler = ProxyHandler(settings, db_session)
+
+        with patch.object(handler, "_forward_request") as mock_forward:
+            status, _, _, _ = await handler.proxy_request(
+                "GET",
+                "/rest/products/search?q=<script>alert(1)</script>",
+                {"User-Agent": "Test", "X-Forwarded-For": "203.0.113.82"},
+                None,
+                "203.0.113.82",
+                "Test",
+            )
+
+        assert status == 403
+        mock_forward.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_proxy_request_handles_errors_gracefully(self, settings):

@@ -11,12 +11,21 @@ from starlette.websockets import WebSocketDisconnect
 
 EVENT_TYPES = {
     "new_traffic",
+    "traffic_created",
     "alerts",
+    "alert_created",
     "alert_status_changes",
     "risk_changes",
+    "risk_updated",
     "chain_updates",
+    "attack_chain_updated",
     "blocks",
+    "block_created",
+    "block_updated",
     "response_actions",
+    "response_action_created",
+    "settings_updated",
+    "notification_read",
     "model_status",
     "system_health",
 }

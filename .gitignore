@@ -18,6 +18,7 @@ htmlcov/
 node_modules/
 frontend/node_modules/
 frontend/dist/
+demo-shop/static/
 dist/
 build/
 

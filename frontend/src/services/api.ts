@@ -81,8 +81,13 @@ export const api = {
     request<Alert>(`/alerts/${id}/${action}`, { method: 'POST', body: JSON.stringify(payload) }),
   sessions: (query?: Query) => request<Page<SessionProfile>>(`/sessions${queryString(query)}`),
   entityRisks: (query?: Query) => request<Page<EntityRisk>>(`/entity-risks${queryString(query)}`),
+  allowListEntity: (entity: string) => request<EntityRisk>(`/entity-risks/${encodeURIComponent(entity)}/allow-list`, { method: 'POST' }),
+  removeAllowListEntity: (entity: string) =>
+    request<EntityRisk>(`/entity-risks/${encodeURIComponent(entity)}/remove-allow-list`, { method: 'POST' }),
   chains: (query?: Query) => request<Page<AttackChain>>(`/attack-chains${queryString(query)}`),
   chain: (id: string) => request<AttackChain>(`/attack-chains/${id}`),
+  updateChain: (id: string, payload: { status?: string; notes?: string }) =>
+    request<AttackChain>(`/attack-chains/${id}`, { method: 'POST', body: JSON.stringify(payload) }),
   blocks: (query?: Query) => request<Page<BlockedEntity>>(`/blocked-entities${queryString(query)}`),
   block: (payload: { entity_fingerprint: string; entity_type?: string; reason: string; minutes?: number }) =>
     request<{ decision: unknown }>('/blocked-entities/block', { method: 'POST', body: JSON.stringify(payload) }),
@@ -92,6 +97,8 @@ export const api = {
     request<DetectionRule>(`/detection-rules/${ruleId}/enabled`, { method: 'POST', body: JSON.stringify({ enabled }) }),
   models: (query?: Query) => request<Page<ModelArtifact>>(`/models${queryString(query)}`),
   modelMetrics: (modelId: string) => request<Page<ModelMetric>>(`/models/${modelId}/metrics`),
+  activateModel: (modelId: string) => request<ModelArtifact>(`/models/${modelId}/activate`, { method: 'POST' }),
+  rollbackModel: (modelId: string) => request<ModelArtifact>(`/models/${modelId}/rollback`, { method: 'POST' }),
   trainingRuns: (query?: Query) => request<Page<TrainingRun>>(`/training-runs${queryString(query)}`),
   feedback: (payload: Record<string, unknown>) =>
     request<{ id: string }>('/analyst-feedback', { method: 'POST', body: JSON.stringify(payload) }),
@@ -100,4 +107,5 @@ export const api = {
   settings: () => request<Page<SystemSetting>>('/settings'),
   updateSetting: (key: string, value: string) =>
     request<SystemSetting>(`/settings/${encodeURIComponent(key)}`, { method: 'PUT', body: JSON.stringify({ value }) }),
+  resetSettings: () => request<{ status: string; count: number }>('/settings/reset-defaults', { method: 'POST' }),
 }

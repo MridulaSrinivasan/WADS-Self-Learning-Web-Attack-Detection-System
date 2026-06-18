@@ -20,6 +20,10 @@ INTERNAL_SOURCE_MARKERS = ("127.", "10.", "172.16.", "172.17.", "172.18.", "192.
 class ResponseMode(str, Enum):
     """Configurable response mode."""
 
+    MONITOR_ONLY = "monitor_only"
+    ALERT_ONLY = "alert_only"
+    TEMPORARY_BLOCK = "temporary_block"
+    STRICT = "strict"
     MONITOR = "monitor"
     CREATE_ALERT = "create_alert"
     RATE_LIMIT = "rate_limit"
@@ -31,6 +35,10 @@ class ResponseMode(str, Enum):
 
 
 MODE_TO_ACTION = {
+    ResponseMode.MONITOR_ONLY: ResponseActionType.MONITOR,
+    ResponseMode.ALERT_ONLY: ResponseActionType.CREATE_ALERT,
+    ResponseMode.TEMPORARY_BLOCK: ResponseActionType.TEMP_BLOCK_SOURCE,
+    ResponseMode.STRICT: ResponseActionType.TEMP_BLOCK_SOURCE,
     ResponseMode.MONITOR: ResponseActionType.MONITOR,
     ResponseMode.CREATE_ALERT: ResponseActionType.CREATE_ALERT,
     ResponseMode.RATE_LIMIT: ResponseActionType.RATE_LIMIT,
@@ -51,6 +59,7 @@ class ResponseContext:
     path: str
     risk_score: float
     source_hint: Optional[str] = None
+    severity: str = "low"
     reason: str = "policy evaluation"
 
 
@@ -76,11 +85,17 @@ class DefensiveResponseService:
         default_mode: ResponseMode = ResponseMode.MONITOR,
         block_minutes: int = 30,
         allow_list: Optional[set[str]] = None,
+        block_threshold: float = 80.0,
+        critical_override: bool = True,
+        block_enabled: bool = False,
     ):
         self.session = session
         self.default_mode = default_mode
         self.block_minutes = block_minutes
         self.allow_list = allow_list or set()
+        self.block_threshold = block_threshold
+        self.critical_override = critical_override
+        self.block_enabled = block_enabled
 
     async def apply(
         self,
@@ -89,10 +104,14 @@ class DefensiveResponseService:
         actor: str = "system",
     ) -> ResponseDecision:
         """Apply a response mode and persist action/audit logs."""
-        selected_mode = mode or self.default_mode
+        selected_mode = self._resolve_mode(context, mode or self.default_mode)
         entity_fp, entity_type = self._entity_for_mode(selected_mode, context)
 
-        if self._must_not_block(context, entity_fp) and selected_mode in {
+        if (
+            self._must_not_block(context, entity_fp)
+            or await self.is_allow_listed(entity_fp)
+            or await self.is_allow_listed(context.session_fingerprint)
+        ) and selected_mode in {
             ResponseMode.RATE_LIMIT,
             ResponseMode.TEMP_SESSION_BLOCK,
             ResponseMode.TEMP_SOURCE_BLOCK,
@@ -101,7 +120,12 @@ class DefensiveResponseService:
 
         expires_at = None
         action_taken = selected_mode not in (ResponseMode.MONITOR, ResponseMode.CREATE_ALERT)
-        if selected_mode in (ResponseMode.TEMP_SESSION_BLOCK, ResponseMode.TEMP_SOURCE_BLOCK):
+        if selected_mode in (
+            ResponseMode.TEMP_SESSION_BLOCK,
+            ResponseMode.TEMP_SOURCE_BLOCK,
+            ResponseMode.TEMPORARY_BLOCK,
+            ResponseMode.STRICT,
+        ):
             expires_at = datetime.utcnow() + timedelta(minutes=self.block_minutes)
             self.session.add(
                 BlockedEntity(
@@ -184,6 +208,24 @@ class DefensiveResponseService:
         if mode == ResponseMode.TEMP_SESSION_BLOCK:
             return context.session_fingerprint, "SESSION"
         return context.source_fingerprint, "SOURCE"
+
+    def _resolve_mode(self, context: ResponseContext, mode: ResponseMode) -> ResponseMode:
+        if mode in {ResponseMode.MONITOR, ResponseMode.MONITOR_ONLY}:
+            return ResponseMode.MONITOR
+        if mode in {ResponseMode.CREATE_ALERT, ResponseMode.ALERT_ONLY}:
+            return ResponseMode.CREATE_ALERT
+        if mode == ResponseMode.RATE_LIMIT:
+            return (
+                ResponseMode.RATE_LIMIT
+                if context.risk_score >= self.block_threshold
+                else ResponseMode.CREATE_ALERT
+            )
+        if mode in {ResponseMode.TEMPORARY_BLOCK, ResponseMode.STRICT}:
+            critical = self.critical_override and context.severity.lower() == "critical"
+            if self.block_enabled and (critical or context.risk_score >= self.block_threshold):
+                return ResponseMode.TEMP_SOURCE_BLOCK
+            return ResponseMode.CREATE_ALERT if context.risk_score > 0 else ResponseMode.MONITOR
+        return mode
 
     def _must_not_block(self, context: ResponseContext, entity_fp: str) -> bool:
         path = context.path.lower()

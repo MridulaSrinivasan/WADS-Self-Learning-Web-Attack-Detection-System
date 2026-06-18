@@ -25,6 +25,10 @@ export type TrafficRequest = {
   method: string
   path: string
   url: string
+  response_status?: number | null
+  status_label?: string | number
+  record_origin?: 'live' | 'demo_seed'
+  decision?: 'allowed' | 'blocked' | 'pending'
   source_ip_fingerprint: string
   user_agent_fingerprint: string
   risk_score: number
@@ -181,6 +185,7 @@ export type SystemSetting = {
   key: string
   value: string
   description?: string | null
+  metadata?: Record<string, unknown>
 }
 
 export type Health = {

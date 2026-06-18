@@ -1,6 +1,103 @@
 # Project Status
 
-Last updated: 2026-06-18
+Last updated: 2026-06-19
+
+## 2026-06-19 Local Demo Shop Upstream
+
+Added `demo-shop`, a local Dockerized FastAPI plus React/TypeScript shopping application for WADS demonstrations. The app runs internally on port `3001`, is connected to the existing Compose network, and is not exposed directly on the host. Docker Compose now configures the WADS backend with `PROXY_UPSTREAM_URL=http://demo-shop:3001` and waits for the `demo-shop` healthcheck before starting the backend.
+
+`demo-shop` includes fake products, product search, product details, login, registration, profile, cart, simulated checkout, orders, and admin views/APIs. All products, users, orders, and payment details are fake. The app uses relative API and asset paths and hash routing so it works through `http://localhost:8000/api/proxy/`.
+
+Detection demo coverage:
+
+- Normal product searches and browsing.
+- Repeated failed logins and rapid username attempts.
+- XSS-like search input.
+- SQL-like search input.
+- `/admin` access attempts.
+- Rapid multi-endpoint browsing for correlation.
+
+Validation results:
+
+- Demo-shop frontend build: passed.
+- Demo-shop backend tests: passed, 5 tests.
+- Backend Ruff: passed.
+- Backend Black: passed, 78 files unchanged.
+- Backend MyPy: passed, no issues in 78 source files.
+- Backend Pytest: passed, 120 tests.
+- WADS frontend build: passed; Vite reported the existing non-failing chunk-size warning.
+- Docker Compose config validation: passed.
+- Demo-shop Docker image build: passed.
+- WADS backend/frontend were not rebuilt; backend was recreated with `PROXY_UPSTREAM_URL=http://demo-shop:3001`.
+- `docker compose exec backend alembic upgrade head`: passed.
+- Docker backend Ruff: passed.
+- Docker backend Black: passed, 78 files unchanged.
+- Docker backend MyPy: passed, no issues in 78 source files.
+- Docker backend Pytest: passed, 120 tests.
+- Docker demo-shop tests with `python -m pytest tests -q`: passed, 5 tests.
+
+Live verification:
+
+- `http://localhost:8000/api/proxy/` returned the `demo-shop` HTML with HTTP `200`.
+- Proxied React asset `/api/proxy/assets/index-qdkN2Ake.js` returned HTTP `200`.
+- Normal shopping through WADS worked: product search returned results, login succeeded, cart add succeeded, and simulated checkout created order `order-74667655-4d25-4259-b226-21157da3c6c1`.
+- Live Traffic recorded the demo-shop requests.
+- Suspicious demo inputs produced alerts and risk changes; latest alert during the smoke was `sql_injection`, top session risk reached `100.0`, and attack-chain count increased to `12`.
+- Temporary block mode returned safe `403` JSON with `error`, `request_id`, `decision`, and `mode`; Live Traffic recorded `decision=blocked`, `forwarded=false`, and risk `84.5`.
+- Runtime response settings were restored to `response_mode=monitor_only`, `block_enabled=false`, `block_threshold=80`, `critical_override=true`, and `temporary_block_minutes=30`.
+- Backend and demo-shop logs did not contain the tested raw password/token/cookie markers.
+- Database telemetry scan did not find raw `demo-password`, failed-login password markers, bearer demo tokens, or raw cookie values.
+
+## 2026-06-18 Proxy Compressed Response Fix
+
+The reverse proxy response path now normalizes upstream response bytes and headers before returning them to FastAPI. Gzip and deflate bodies are decoded binary-safely when needed, stale `Content-Encoding` is removed when bytes are decoded, Brotli responses are either decoded when support is available or returned with `Content-Encoding: br` preserved for browser decoding, and hop-by-hop headers plus stale `Content-Length` are removed before FastAPI recalculates the downstream length.
+
+The fix preserves content type, charset, status code, cookies represented in the existing header contract, redirects, safe response headers, binary bodies, telemetry persistence, detection, blocking, and redaction behavior.
+
+Validation results:
+
+- Local backend Ruff: passed
+- Local backend Black: passed, 77 files unchanged
+- Local backend MyPy: passed, no issues in 77 source files
+- Local backend Pytest: passed, 117 tests
+- Frontend build: passed; Vite reported the existing non-failing chunk-size warning
+- `docker compose up -d --build`: passed
+- Docker backend Ruff: passed
+- Docker backend Black: passed, 77 files unchanged
+- Docker backend MyPy: passed, no issues in 77 source files
+- Docker backend Pytest: passed, 117 tests
+
+Live verification:
+
+- `http://localhost:8000/api/proxy/` with `Accept-Encoding: identity` returned readable Juice Shop HTML and no `Content-Encoding`.
+- `http://localhost:8000/api/proxy/` with browser-style `Accept-Encoding: gzip, deflate, br` returned Brotli bytes with `Content-Encoding: br`, so browsers can decode instead of rendering compressed data as text.
+- Chrome DevTools Protocol verification rendered the proxied page normally: DOM length `232535`, contained `OWASP Juice Shop`, and had no Unicode replacement-character corruption.
+- Live proxied HTML, JSON, JavaScript, CSS, and favicon routes returned `200` with correct content types.
+
+## 2026-06-18 Response Policy Enforcement Fix
+
+The proxy now evaluates live detections, final risk, runtime settings, allow-list rules, and response policy before forwarding request-only attacks upstream. In blocking modes, blocked requests return a safe `403` JSON response with `request_id` and `decision`, persist `decision=blocked`, persist the linked `HttpResponse` status as `403`, create the response action/audit records, publish the final traffic event, and do not call the upstream Juice Shop route.
+
+Live verification after rebuilding Docker:
+
+- Runtime settings were changed through the API to `response_mode=temporary_block`, `block_enabled=true`, `auto_block_threshold=80`, `block_threshold=80`, `critical_override=true`, and `temporary_block_minutes=5`.
+- SQL injection marker `enforce20260618234150` returned HTTP `403`.
+- A follow-up `curl.exe` check confirmed the `403` body is safe JSON with `error`, `request_id`, `decision`, and `mode`.
+- Live Traffic showed `response_status=403`, `decision=blocked`, `is_blocked=true`, `forwarded=false`, and risk `84.5`.
+- Tests also cover temporary-block mode for risk 85+, strict-mode critical SQL injection blocking, and strict-mode high-risk XSS blocking without forwarding upstream.
+
+Validation results:
+
+- Local backend Ruff: passed
+- Local backend Black: passed, 77 files unchanged
+- Local backend MyPy: passed, no issues in 77 source files
+- Local backend Pytest: passed, 112 tests
+- Frontend build: passed; Vite reported the existing non-failing chunk-size warning
+- `docker compose up -d --build`: passed
+- Docker backend Ruff: passed
+- Docker backend Black: passed, 77 files unchanged
+- Docker backend MyPy: passed, no issues in 77 source files
+- Docker backend Pytest: passed, 112 tests
 
 ## 2026-06-18 Authentication Configuration and Documentation Fix
 
@@ -15,6 +112,65 @@ Validation results from Docker:
 - `docker compose exec backend black --check app tests`: passed, 77 files unchanged
 - `docker compose exec backend mypy app tests`: passed, no issues in 77 source files
 - `docker compose exec backend pytest tests -q`: passed, 106 tests
+
+## 2026-06-18 Live Proxy Detection Integration Fix
+
+Live proxy traffic now flows through request/response persistence, normalized feature extraction, rule detection, risk scoring, security event and alert persistence, attack-chain correlation, monitor-mode response action logging, and WebSocket event publication. The SOC dashboard now reads the real persisted response status on traffic rows and invalidates affected API queries when live WebSocket events arrive.
+
+Fresh correlation-demo traffic was sent through `/api/proxy` after rebuilding the Docker stack, without rerunning the seed script. The live APIs showed new records in Live Traffic, Alerts, Attack Chains, Sessions & Risk, and Response & Audit:
+
+- Marker: `codexlive20260618204231`
+- Live Traffic: latest XSS request showed `response_status=200` and `risk_score=36.49`
+- Live Traffic: SQL injection request showed real upstream `response_status=500` and `risk_score=43.08`
+- Alerts: latest live alert type `xss`, risk `36.49`
+- Attack Chains: latest live chain risk `43.08`, categories included `sensitive_endpoint_probing`, `sql_injection`, and `xss`
+- Sessions & Risk: latest live session risk `43.08`; top entity risk `43.08`
+- Response & Audit: latest response action `MONITOR`
+
+Validation results:
+
+- `docker compose exec backend ruff check app tests`: passed
+- `docker compose exec backend black --check app tests`: passed, 77 files unchanged
+- `docker compose exec backend mypy app tests`: passed, no issues in 77 source files
+- `docker compose exec backend pytest tests -q`: passed, 107 tests
+- `npm run build` in `frontend`: passed; Vite reported the existing non-failing chunk-size warning
+- `docker compose up -d --build`: passed; backend, PostgreSQL, and Redis healthy
+
+## 2026-06-18 SOC Hardening Pass
+
+The remaining SOC issues were addressed without rebuilding working modules. Risk scoring is now severity-aware with minimum floors for medium, high, and critical detections. The response policy supports `monitor_only`, `alert_only`, `rate_limit`, `temporary_block`, and `strict`, with configurable blocking, block threshold, critical-severity override, and temporary block duration. The default persisted runtime setting was restored to `monitor_only` with blocking disabled after verification.
+
+Traffic rows now expose `response_status`, `status_label`, and `record_origin`. Older records recover status from linked `HttpResponse` rows when metadata lacks `response_status`; records without any HTTP response return `connection error` instead of a numeric zero. Live records are marked `live`; seed-script records with demo metadata are marked `demo_seed`, and the dashboard banner appears only when demo seed records exist.
+
+Dashboard controls were connected to real APIs for settings save/reset, alert mutations, chain status updates, entity block/unblock/allow-list actions, rule enable/disable, model activate/rollback attempts, notification read state, and WebSocket-driven query invalidation. Model activation is rejected unless a real trained model has metrics/training rows and is not demo seed data.
+
+Validation results:
+
+- Backend Ruff: passed
+- Backend Black: passed, 77 files unchanged
+- Backend MyPy: passed, no issues in 77 source files
+- Backend Pytest: passed, 109 tests
+- Frontend typecheck (`npx tsc --noEmit`): passed
+- Frontend lint: passed
+- Frontend build: passed; Vite reported the existing non-failing chunk-size warning
+- `docker compose up -d --build`: passed; backend, PostgreSQL, and Redis healthy
+
+Live verification:
+
+- Settings save succeeded for `response_mode=strict`, `block_enabled=true`, `block_threshold=80`, `critical_override=true`, and `temporary_block_minutes=5`.
+- XSS produced risk `64.25`, satisfying the high-severity floor.
+- SQL injection produced risk `84.5`, satisfying the critical-severity floor.
+- Strict response mode created `TEMP_BLOCK_SOURCE`; the next request from the same external forwarded source returned `403`.
+- Latest live SQLi traffic showed real upstream status `500`, not status `0`.
+- Live records appeared with `record_origin=live`.
+- Settings were restored afterward to `response_mode=monitor_only`, `block_enabled=false`, `block_threshold=80`, `critical_override=true`, and `temporary_block_minutes=30`.
+- API/log/database scans did not find the fake secret marker, bearer tokens, authorization headers, cookies, or raw password values.
+
+Remaining limitations:
+
+- The frontend still has a non-failing large bundle warning; code splitting remains a later optimization.
+- Full browser automation was not added; dashboard controls are API-backed and covered by backend/API tests plus TypeScript/lint/build checks.
+- Rule threshold editing is represented through managed settings for thresholds; individual regex rule body editing remains intentionally out of scope.
 
 ## Current Phase Result
 

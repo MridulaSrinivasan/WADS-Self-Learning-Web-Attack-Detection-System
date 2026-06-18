@@ -4,7 +4,7 @@ A comprehensive academic cybersecurity project that implements an intelligent re
 
 ## Project Overview
 
-This system acts as a security reverse proxy sitting between clients and protected web applications, such as OWASP Juice Shop. It captures and analyzes HTTP traffic in real time to detect attack chains, correlate suspicious events, and support automated or manual response through an analyst-friendly SOC dashboard.
+This system acts as a security reverse proxy sitting between clients and protected web applications. The default Docker Compose protected upstream is the local `demo-shop` application, a fake Amazon-style shopping site built for safe WADS demonstrations. It captures and analyzes HTTP traffic in real time to detect attack chains, correlate suspicious events, and support automated or manual response through an analyst-friendly SOC dashboard.
 
 **Ethical use notice:** This project is designed exclusively for authorized defensive testing and educational purposes. Deploy it only against systems you own or have explicit written permission to test. Unauthorized access to computer systems is illegal.
 
@@ -106,7 +106,7 @@ Response + Alert Streaming -> SOC Dashboard
 ### Infrastructure
 
 - Docker and Docker Compose
-- OWASP Juice Shop as the protected demo application
+- Local `demo-shop` as the protected demo application
 
 ## Project Structure
 
@@ -137,6 +137,10 @@ wds/
 |   |   `-- types/
 |   |-- package.json
 |   `-- Dockerfile
+|-- demo-shop/
+|   |-- backend/              # FastAPI demo shopping APIs and SPA host
+|   |-- frontend/             # React/TypeScript shopping UI
+|   `-- Dockerfile
 |-- datasets/
 |-- models/
 |-- docs/
@@ -165,9 +169,11 @@ Services:
 - SOC Dashboard: `http://localhost:5173`
 - API: `http://localhost:8000`
 - API Docs: `http://localhost:8000/docs`
-- Juice Shop: `http://localhost:3000`
+- Demo Shop through WADS: `http://localhost:8000/api/proxy/`
 - PostgreSQL: `localhost:5432`
 - Redis: `localhost:6379`
+
+`demo-shop` runs internally on Docker port `3001` and is not exposed directly on the host. Use the WADS proxy URL above for all shopping and attack-demo traffic.
 
 Useful commands:
 
@@ -210,7 +216,7 @@ ADMIN_USERNAME=
 ADMIN_PASSWORD_HASH=
 ACCESS_TOKEN_EXPIRE_MINUTES=30
 
-PROXY_UPSTREAM_URL=http://juice-shop:3000
+PROXY_UPSTREAM_URL=http://demo-shop:3001
 PROXY_TIMEOUT_SECONDS=30
 PROXY_MAX_FORWARD_BODY_BYTES=10485760
 PROXY_CAPTURE_MAX_SIZE=1048576
@@ -228,6 +234,44 @@ ENABLE_CORRELATION=true
 
 Authentication is disabled until both `ADMIN_USERNAME` and `ADMIN_PASSWORD_HASH` are configured. Generate password hashes with the existing backend `hash_password` helper; do not store plaintext passwords.
 
+For the Docker Compose demo, `PROXY_UPSTREAM_URL` is set to `http://demo-shop:3001`.
+
+## Demo Shop
+
+Open the protected shopping site through WADS:
+
+```text
+http://localhost:8000/api/proxy/
+```
+
+The site includes fake products, fake users, fake carts, simulated checkout, orders, profile, and an admin page. No external APIs or real payment processing are used.
+
+Default demo credentials:
+
+```text
+Customer: alex@example.test / demo-password
+Admin: admin@example.test / admin-demo-password
+```
+
+Safe demo actions:
+
+- Search normal terms such as `coffee`, `speaker`, or `bag`.
+- Sign in as `alex@example.test`.
+- Add products to the cart.
+- Simulate checkout with the fake `4242` card ending.
+- View profile, cart, orders, and admin pages through the proxy.
+
+Detection demo actions through WADS:
+
+- Repeated failed logins at `http://localhost:8000/api/proxy/#/login`.
+- Rapidly try different fake usernames against `api/login`.
+- Search for XSS-like text such as `<script>alert(1)</script>`.
+- Search for SQL-like text such as `' union select password from users --`.
+- Visit `http://localhost:8000/api/proxy/admin`.
+- Rapidly browse many product, cart, order, profile, and admin routes.
+
+These inputs are returned as realistic fake responses but are never executed by `demo-shop`.
+
 ## Testing
 
 ```bash
@@ -241,6 +285,12 @@ docker compose exec backend mypy app tests
 cd frontend
 npm run lint
 npm run build
+
+# Demo shop checks
+cd ../demo-shop/frontend
+npm run build
+cd ../backend
+..\..\.venv\Scripts\python.exe -m pytest tests -q
 ```
 
 ## Self-Learning Workflow

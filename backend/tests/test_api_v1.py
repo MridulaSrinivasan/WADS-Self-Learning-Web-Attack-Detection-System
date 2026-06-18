@@ -71,7 +71,7 @@ async def test_dashboard_and_traffic_filtering(api_client, api_session):
         url="http://target/login?password=secret",
         source_ip_fingerprint="src",
         user_agent_fingerprint="ua",
-        extra_metadata={"request_body": "secret", "safe": "ok"},
+        extra_metadata={"request_body": "secret", "safe": "ok", "record_origin": "live"},
     )
     api_session.add(request)
     await api_session.flush()
@@ -88,10 +88,14 @@ async def test_dashboard_and_traffic_filtering(api_client, api_session):
 
     summary = api_client.get("/api/v1/dashboard/summary")
     traffic = api_client.get("/api/v1/traffic/requests?method=POST")
+    live_traffic = api_client.get("/api/v1/traffic/requests?origin=live")
     responses = api_client.get("/api/v1/traffic/responses?status_code=401")
 
     assert summary.status_code == 200
     assert traffic.json()["total"] == 1
+    assert live_traffic.json()["total"] == 1
+    assert traffic.json()["items"][0]["response_status"] == 401
+    assert traffic.json()["items"][0]["record_origin"] == "live"
     assert "request_body" not in traffic.json()["items"][0]["metadata"]
     assert "password=secret" not in traffic.json()["items"][0]["url"]
     assert responses.json()["items"][0]["status_code"] == 401
@@ -193,15 +197,23 @@ async def test_chain_detail_rules_models_and_settings(api_client, api_session):
         headers=auth_headers("admin"),
     )
     setting = api_client.put(
-        "/api/v1/settings/example",
-        json={"value": "on"},
+        "/api/v1/settings/response_mode",
+        json={"value": "alert_only"},
         headers=auth_headers("admin"),
     )
+    invalid = api_client.put(
+        "/api/v1/settings/response_mode",
+        json={"value": "invalid"},
+        headers=auth_headers("admin"),
+    )
+    reset = api_client.post("/api/v1/settings/reset-defaults", headers=auth_headers("admin"))
 
     assert chain_response.status_code == 200
     assert rules.status_code == 200
     assert toggle.json()["enabled"] is False
-    assert setting.json()["key"] == "example"
+    assert setting.json()["key"] == "response_mode"
+    assert invalid.status_code == 400
+    assert reset.json()["status"] == "reset"
 
 
 def test_websocket_heartbeat_and_malformed(api_client):

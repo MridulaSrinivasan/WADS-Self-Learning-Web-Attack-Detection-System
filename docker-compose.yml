@@ -46,6 +46,27 @@ services:
       - wads-network
     restart: unless-stopped
 
+  demo-shop:
+    build:
+      context: ./demo-shop
+      dockerfile: Dockerfile
+    container_name: wads-demo-shop
+    expose:
+      - "3001"
+    networks:
+      - wads-network
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; response = urllib.request.urlopen('http://127.0.0.1:3001/health', timeout=5); raise SystemExit(0 if response.status == 200 else 1)"
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
   backend:
     build:
       context: ./backend
@@ -61,8 +82,8 @@ services:
       ADMIN_USERNAME: ""
       ADMIN_PASSWORD_HASH: ""
       ACCESS_TOKEN_EXPIRE_MINUTES: "30"
-      PROTECTED_TARGET_URL: http://juice-shop:3000
-      PROXY_UPSTREAM_URL: http://juice-shop:3000
+      PROTECTED_TARGET_URL: http://demo-shop:3001
+      PROXY_UPSTREAM_URL: http://demo-shop:3001
     ports:
       - "8000:8000"
     depends_on:
@@ -70,8 +91,8 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
-      juice-shop:
-        condition: service_started
+      demo-shop:
+        condition: service_healthy
     volumes:
       - ./backend:/app
       - backend_logs:/app/logs

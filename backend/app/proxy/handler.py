@@ -1,16 +1,27 @@
 """Reverse proxy handler for forwarding traffic and capturing metadata."""
 
+import gzip
 import json
 import logging
 import time
+import zlib
 from datetime import datetime
-from typing import Optional, Any
+from typing import Optional, Any, Callable, cast
 from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 from uuid import uuid4
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import distinct, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.attributes import flag_modified
+
+from app.correlation import AttackChainCorrelator, CorrelationInput
+from app.detection.behavior import BehaviorSnapshot, BehaviorTracker
+from app.detection.features import build_normalized_features
+from app.detection.service import DetectionService
+from app.models import Alert, ResponseActionLog, SecurityEvent, SystemSetting
+from app.response import DefensiveResponseService, ResponseContext, ResponseDecision, ResponseMode
+from app.websocket.manager import websocket_manager
 
 from ..core.config import Settings
 from ..core.fingerprinting import FingerprintService
@@ -20,6 +31,11 @@ from ..services.session_service import SessionService
 
 logger = logging.getLogger(__name__)
 BODY_PREVIEW_LIMIT = 4096
+
+try:
+    import brotli
+except ImportError:
+    brotli = None
 
 HOP_BY_HOP_HEADERS = {
     "connection",
@@ -38,6 +54,7 @@ DECODED_RESPONSE_HEADERS = {
     "content-encoding",
     "content-length",
 }
+CONTENT_LENGTH_HEADERS = {"content-length"}
 
 
 class ProxyHandler:
@@ -81,6 +98,82 @@ class ProxyHandler:
         return {
             key: value for key, value in safe.items() if key.lower() not in DECODED_RESPONSE_HEADERS
         }
+
+    def _get_binary_safe_response_headers(
+        self, headers: dict[str, str], *, remove_encoding: bool
+    ) -> dict[str, str]:
+        """Return browser-safe response headers for the exact bytes sent downstream."""
+        safe = self._get_safe_headers(headers)
+        excluded = set(CONTENT_LENGTH_HEADERS)
+        if remove_encoding:
+            excluded.add("content-encoding")
+        return {key: value for key, value in safe.items() if key.lower() not in excluded}
+
+    def _normalize_upstream_response(
+        self, body: bytes, headers: dict[str, str]
+    ) -> tuple[bytes, dict[str, str]]:
+        """Align upstream response headers with the bytes returned to FastAPI.
+
+        HTTPX decodes gzip/deflate, and Brotli when optional Brotli support exists, but
+        it preserves the original Content-Encoding header. If we send decoded bytes with
+        that stale header, browsers attempt to decompress plain HTML/JS/CSS and display
+        unreadable binary text. When a coding is still present and supported here, decode
+        it. If Brotli support is unavailable and the body is still Brotli-compressed,
+        preserve Content-Encoding so the browser can decode it.
+        """
+        content_encoding = self._header_value(headers, "content-encoding")
+        if not content_encoding:
+            return body, self._get_binary_safe_response_headers(headers, remove_encoding=False)
+
+        encodings = [
+            item.strip().lower()
+            for item in content_encoding.split(",")
+            if item.strip() and item.strip().lower() != "identity"
+        ]
+        if not encodings:
+            return body, self._get_binary_safe_response_headers(headers, remove_encoding=True)
+
+        decoded = body
+        try:
+            for encoding in reversed(encodings):
+                decoded = self._decode_content_encoding(decoded, encoding)
+        except RuntimeError:
+            return body, self._get_binary_safe_response_headers(headers, remove_encoding=False)
+        except (OSError, zlib.error, ValueError):
+            return body, self._get_binary_safe_response_headers(headers, remove_encoding=True)
+
+        return decoded, self._get_binary_safe_response_headers(headers, remove_encoding=True)
+
+    def _decode_content_encoding(self, body: bytes, encoding: str) -> bytes:
+        """Decode one HTTP content coding without interpreting the payload as text."""
+        decoders: dict[str, Callable[[bytes], bytes]] = {
+            "gzip": gzip.decompress,
+            "x-gzip": gzip.decompress,
+            "deflate": self._decompress_deflate,
+        }
+        if encoding == "br":
+            if brotli is None:
+                raise RuntimeError("Brotli response received but Brotli support is unavailable")
+            return cast(bytes, brotli.decompress(body))
+        decoder = decoders.get(encoding)
+        if decoder is None:
+            raise ValueError(f"Unsupported content encoding: {encoding}")
+        return decoder(body)
+
+    def _decompress_deflate(self, body: bytes) -> bytes:
+        """Decode zlib-wrapped or raw deflate response bytes."""
+        try:
+            return zlib.decompress(body)
+        except zlib.error:
+            return zlib.decompress(body, -zlib.MAX_WBITS)
+
+    def _header_value(self, headers: dict[str, str], name: str) -> Optional[str]:
+        """Read a header from a plain dict using case-insensitive matching."""
+        name_lower = name.lower()
+        for key, value in headers.items():
+            if key.lower() == name_lower:
+                return value
+        return None
 
     def _extract_query_params(self, path: str) -> dict[str, Any]:
         """Extract query parameters from path."""
@@ -145,7 +238,11 @@ class ProxyHandler:
                     content=body,
                     follow_redirects=True,
                 )
-                return response.status_code, response.content, dict(response.headers)
+                response_body, response_headers = self._normalize_upstream_response(
+                    response.content,
+                    dict(response.headers),
+                )
+                return response.status_code, response_body, response_headers
         except httpx.TimeoutException:
             logger.error(f"Proxy timeout for {method} {urlparse(url).path}")
             raise
@@ -214,40 +311,11 @@ class ProxyHandler:
             json.dumps(headers_for_telemetry, sort_keys=True)
         )
 
-        # Perform forward
-        status_code: int = 502
+        # Prepare values populated by either policy blocking or upstream forwarding.
+        status_code: int = 0
         response_body: bytes = b""
         response_headers_dict: dict[str, str] = {}
-        duration: float = 0.0
-
-        try:
-            status_code, response_body, response_headers_dict = await self._forward_request(
-                method, path, headers_for_upstream, body
-            )
-        except httpx.TimeoutException:
-            status_code = 504
-        except (httpx.ConnectError, Exception):
-            status_code = 502
-        finally:
-            duration = time.time() - start_time
-
-        # Capture response telemetry
-        response_headers_safe = redact_headers(
-            self._get_safe_response_headers(dict(response_headers_dict))
-        )
-        response_body_size = len(response_body) if response_body else 0
-        is_response_oversized = response_body_size > self.max_response_body_capture
-        response_content_type = response_headers_dict.get("content-type")
-
-        redacted_response_body = None
-        if response_body and not is_response_oversized:
-            redacted_response_body = redact_body(response_body, response_content_type)
-
-        response_body_fp = self.fingerprint_service.fingerprint_body(response_body)
-
-        response_headers_fp = self.fingerprint_service.fingerprint_body(
-            json.dumps(response_headers_safe, sort_keys=True)
-        )
+        duration: float = time.time() - start_time
 
         # Prepare safe request metadata (no raw secrets or bodies)
         request_metadata: dict[str, Any] = {
@@ -262,23 +330,16 @@ class ProxyHandler:
             "body_size": body_size,
             "content_type": content_type,
             "processing_duration_ms": duration * 1000,
-            "forwarded": status_code not in (502, 504, 413),
+            "response_status": None,
+            "status_label": "pending",
+            "forwarded": False,
+            "decision": "pending",
             "is_oversized": is_oversized_capture,
             "request_body": self._safe_body_preview(redacted_body, is_oversized_capture),
+            "record_origin": "live",
         }
 
-        # Prepare safe response metadata
-        response_metadata: dict[str, Any] = {
-            "response_body_fingerprint": response_body_fp,
-            "response_headers": response_headers_safe,
-            "body_size": response_body_size,
-            "content_type": response_content_type,
-            "is_error": status_code >= 400,
-            "is_oversized": is_response_oversized,
-            "response_body": self._safe_body_preview(redacted_response_body, is_response_oversized),
-        }
-
-        # Persist request
+        http_request: HttpRequest | None = None
         try:
             http_request = HttpRequest(
                 id=request_id,
@@ -295,38 +356,25 @@ class ProxyHandler:
             self.session.add(http_request)
             await self.session.flush()
 
-            # Persist response
-            http_response = HttpResponse(
-                request_id=request_id,
-                status_code=status_code,
-                response_body_hash=response_body_fp,
-                headers_hash=response_headers_fp,
-                extra_metadata=response_metadata,
-            )
-            self.session.add(http_response)
-
             session_profile = await self.session.scalar(
                 select(SessionProfile).where(SessionProfile.session_id_fingerprint == session_fp)
             )
             now = datetime.utcnow()
             if isinstance(session_profile, SessionProfile):
                 session_profile.request_count += 1
-                if status_code >= 400:
-                    session_profile.error_count += 1
                 session_profile.last_seen = now
                 session_profile.risk_score = max(session_profile.risk_score, 0.0)
                 session_profile.anomaly_score = max(session_profile.anomaly_score, 0.0)
-                session_profile.is_blocked = session_profile.is_blocked or status_code == 413
             else:
                 self.session.add(
                     SessionProfile(
                         session_id_fingerprint=session_fp,
                         session_id=session_fp,
                         request_count=1,
-                        error_count=1 if status_code >= 400 else 0,
+                        error_count=0,
                         anomaly_score=0.0,
                         risk_score=0.0,
-                        is_blocked=status_code == 413,
+                        is_blocked=False,
                         first_seen=now,
                         last_seen=now,
                         extra_metadata={},
@@ -334,16 +382,129 @@ class ProxyHandler:
                 )
 
             await self.session.commit()
+            decision: ResponseDecision | None = None
+            if isinstance(self.session, AsyncSession):
+                decision = await self._run_live_security_pipeline(
+                    request_id=request_id,
+                    method=method,
+                    path=safe_path,
+                    client_ip=client_ip,
+                    request_metadata=request_metadata,
+                    status_code=200,
+                    session_fp=session_fp,
+                    ip_fp=ip_fp,
+                    ua_fp=ua_fp,
+                )
+
+            if decision is not None and decision.action_taken:
+                status_code = 403
+                response_body = json.dumps(
+                    {
+                        "error": "blocked",
+                        "request_id": str(request_id),
+                        "decision": "blocked",
+                        "mode": decision.mode.value,
+                    }
+                ).encode("utf-8")
+                response_headers_dict = {"content-type": "application/json"}
+                duration = time.time() - start_time
+                await self._persist_final_response(
+                    request_id=request_id,
+                    status_code=status_code,
+                    response_body=response_body,
+                    response_headers_dict=response_headers_dict,
+                    request_metadata=request_metadata,
+                    decision="blocked",
+                    duration_ms=duration * 1000,
+                    http_request=http_request,
+                )
+                await websocket_manager.broadcast(
+                    "traffic_created",
+                    {
+                        "request_id": str(request_id),
+                        "session_id": session_fp,
+                        "path": safe_path,
+                        "method": method,
+                        "status_code": status_code,
+                        "decision": "blocked",
+                    },
+                )
+                return (
+                    status_code,
+                    response_body,
+                    self._get_binary_safe_response_headers(
+                        response_headers_dict, remove_encoding=False
+                    ),
+                    request_metadata,
+                )
+
+            try:
+                status_code, response_body, response_headers_dict = await self._forward_request(
+                    method, path, headers_for_upstream, body
+                )
+                response_body, response_headers_dict = self._normalize_upstream_response(
+                    response_body, response_headers_dict
+                )
+            except httpx.TimeoutException:
+                status_code = 504
+                response_body = b'{"error": "upstream timeout"}'
+                response_headers_dict = {"content-type": "application/json"}
+            except (httpx.ConnectError, Exception):
+                status_code = 502
+                response_body = b'{"error": "connection error"}'
+                response_headers_dict = {"content-type": "application/json"}
+            finally:
+                duration = time.time() - start_time
+
+            await self._persist_final_response(
+                request_id=request_id,
+                status_code=status_code,
+                response_body=response_body,
+                response_headers_dict=response_headers_dict,
+                request_metadata=request_metadata,
+                decision="allowed",
+                duration_ms=duration * 1000,
+                http_request=http_request,
+            )
+            if isinstance(self.session, AsyncSession):
+                await websocket_manager.broadcast(
+                    "traffic_created",
+                    {
+                        "request_id": str(request_id),
+                        "session_id": session_fp,
+                        "path": safe_path,
+                        "method": method,
+                        "status_code": status_code,
+                        "risk_score": http_request.risk_score,
+                        "decision": "allowed",
+                    },
+                )
         except Exception as e:
             await self.session.rollback()
             logger.error(f"Failed to persist telemetry for request {request_id}: {e}")
             if not self.settings.proxy_persistence_fail_open:
                 raise
+            if status_code == 0:
+                try:
+                    status_code, response_body, response_headers_dict = await self._forward_request(
+                        method, path, headers_for_upstream, body
+                    )
+                    response_body, response_headers_dict = self._normalize_upstream_response(
+                        response_body, response_headers_dict
+                    )
+                except httpx.TimeoutException:
+                    status_code = 504
+                    response_body = b'{"error": "upstream timeout"}'
+                    response_headers_dict = {"content-type": "application/json"}
+                except (httpx.ConnectError, Exception):
+                    status_code = 502
+                    response_body = b'{"error": "connection error"}'
+                    response_headers_dict = {"content-type": "application/json"}
 
         return (
             status_code,
             response_body,
-            self._get_safe_response_headers(response_headers_dict),
+            self._get_binary_safe_response_headers(response_headers_dict, remove_encoding=False),
             request_metadata,
         )
 
@@ -351,3 +512,341 @@ class ProxyHandler:
         """Legacy method for backward compatibility."""
         session_data = f"{ip_fp}:{ua_fp}"
         return self.fingerprint_service.fingerprint_session(session_data)
+
+    async def _run_live_security_pipeline(
+        self,
+        *,
+        request_id: Any,
+        method: str,
+        path: str,
+        client_ip: str,
+        request_metadata: dict[str, Any],
+        status_code: int,
+        session_fp: str,
+        ip_fp: str,
+        ua_fp: str,
+    ) -> ResponseDecision | None:
+        """Run detection, risk, correlation, response logging, and WebSocket updates."""
+        profile = await self.session.scalar(
+            select(SessionProfile).where(SessionProfile.session_id_fingerprint == session_fp)
+        )
+        request_count = profile.request_count if isinstance(profile, SessionProfile) else 1
+        error_count = profile.error_count if isinstance(profile, SessionProfile) else 0
+        previous_risk = profile.risk_score if isinstance(profile, SessionProfile) else 0.0
+        session_age_seconds = 0.0
+        if isinstance(profile, SessionProfile):
+            session_age_seconds = max((profile.last_seen - profile.first_seen).total_seconds(), 0.0)
+
+        endpoint_count = len(
+            (
+                await self.session.execute(
+                    select(distinct(HttpRequest.path)).where(HttpRequest.session_id == session_fp)
+                )
+            )
+            .scalars()
+            .all()
+        )
+
+        base_features = build_normalized_features(
+            request_id=request_id,
+            session_fingerprint=session_fp,
+            source_fingerprint=ip_fp,
+            user_agent_fingerprint=ua_fp,
+            method=method,
+            path=path,
+            query_params=dict(request_metadata.get("query_params") or {}),
+            headers=dict(request_metadata.get("request_headers") or {}),
+            body_size=int(request_metadata.get("body_size") or 0),
+            content_type=request_metadata.get("content_type"),
+            response_status=status_code,
+            duration_ms=float(request_metadata.get("processing_duration_ms") or 0.0),
+            safe_body=(
+                str(request_metadata["request_body"])
+                if request_metadata.get("request_body") is not None
+                else None
+            ),
+            request_rate=float(request_count),
+            endpoint_diversity=endpoint_count,
+            session_age_seconds=session_age_seconds,
+            previous_risk=previous_risk,
+            auth_failure_count=1 if status_code in (401, 403) else 0,
+            status_4xx_count=error_count,
+        )
+        behavior = await BehaviorTracker(None, self.settings.behavior_window_seconds).update(
+            base_features, time.time()
+        )
+        if not behavior.redis_available:
+            behavior = BehaviorSnapshot(
+                request_rate=float(request_count),
+                auth_failure_count=1 if status_code in (401, 403) else 0,
+                endpoint_diversity=endpoint_count,
+                status_4xx_count=error_count,
+                sensitive_sequence_count=(
+                    1
+                    if any(
+                        marker in base_features.normalized_path
+                        for marker in ("/admin", "/.env", "/config", "/backup")
+                    )
+                    else 0
+                ),
+                redis_available=False,
+            )
+        features = build_normalized_features(
+            request_id=request_id,
+            session_fingerprint=session_fp,
+            source_fingerprint=ip_fp,
+            user_agent_fingerprint=ua_fp,
+            method=method,
+            path=path,
+            query_params=dict(request_metadata.get("query_params") or {}),
+            headers=dict(request_metadata.get("request_headers") or {}),
+            body_size=int(request_metadata.get("body_size") or 0),
+            content_type=request_metadata.get("content_type"),
+            response_status=status_code,
+            duration_ms=float(request_metadata.get("processing_duration_ms") or 0.0),
+            safe_body=(
+                str(request_metadata["request_body"])
+                if request_metadata.get("request_body") is not None
+                else None
+            ),
+            request_rate=behavior.request_rate,
+            endpoint_diversity=behavior.endpoint_diversity,
+            session_age_seconds=session_age_seconds,
+            previous_risk=previous_risk,
+            auth_failure_count=behavior.auth_failure_count,
+            status_4xx_count=behavior.status_4xx_count,
+            sensitive_sequence_count=behavior.sensitive_sequence_count,
+        )
+
+        findings, risk = await DetectionService(self.session).analyze_and_persist(
+            features,
+            behavior,
+        )
+
+        if not findings and risk.score <= 0:
+            return None
+
+        alerts = list(
+            (await self.session.execute(select(Alert).where(Alert.request_id == request_id)))
+            .scalars()
+            .all()
+        )
+        events = list(
+            (
+                await self.session.execute(
+                    select(SecurityEvent).where(SecurityEvent.request_id == request_id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        await websocket_manager.broadcast(
+            "risk_updated",
+            {
+                "request_id": str(request_id),
+                "session_id": session_fp,
+                "source_fingerprint": ip_fp,
+                "risk_score": risk.score,
+                "event_count": len(events),
+            },
+        )
+        for alert in alerts:
+            await websocket_manager.broadcast(
+                "alert_created",
+                {
+                    "id": str(alert.id),
+                    "request_id": str(alert.request_id),
+                    "alert_type": alert.alert_type,
+                    "severity": alert.severity.value,
+                    "risk_score": alert.risk_score,
+                },
+            )
+
+        correlator = AttackChainCorrelator(self.session)
+        alert_ids = tuple(alert.id for alert in alerts)
+        chain_ids = set()
+        for finding in findings:
+            chain = await correlator.correlate(
+                CorrelationInput.from_finding(
+                    finding,
+                    source_fingerprint=ip_fp,
+                    user_agent_fingerprint=ua_fp,
+                    path=features.normalized_path,
+                    risk_score=risk.score,
+                    alert_ids=alert_ids,
+                )
+            )
+            chain_ids.add(str(chain.id))
+            await websocket_manager.broadcast(
+                "attack_chain_updated",
+                {
+                    "id": str(chain.id),
+                    "request_id": str(request_id),
+                    "risk_score": chain.risk_score,
+                    "severity": chain.severity,
+                    "status": chain.status,
+                },
+            )
+
+        policy = await self._response_policy_settings()
+        severity = self._max_finding_severity([finding.severity for finding in findings])
+        decision = await DefensiveResponseService(
+            self.session,
+            default_mode=ResponseMode(str(policy["response_mode"])),
+            block_minutes=int(str(policy["temporary_block_minutes"])),
+            block_threshold=float(str(policy["block_threshold"])),
+            critical_override=policy["critical_override"] is True,
+            block_enabled=policy["block_enabled"] is True,
+        ).apply(
+            ResponseContext(
+                session_fingerprint=session_fp,
+                source_fingerprint=ip_fp,
+                source_hint=client_ip,
+                path=features.normalized_path,
+                risk_score=risk.score,
+                severity=severity,
+                reason="live detection policy evaluation",
+            )
+        )
+        action = (
+            (
+                await self.session.execute(
+                    select(ResponseActionLog)
+                    .where(ResponseActionLog.entity_fingerprint == decision.entity_fingerprint)
+                    .order_by(ResponseActionLog.timestamp.desc())
+                    .limit(1)
+                )
+            )
+            .scalars()
+            .first()
+        )
+        await websocket_manager.broadcast(
+            "response_action_created",
+            {
+                "id": str(action.id) if isinstance(action, ResponseActionLog) else None,
+                "entity_fingerprint": decision.entity_fingerprint,
+                "entity_type": decision.entity_type,
+                "mode": decision.mode.value,
+                "action_taken": decision.action_taken,
+                "risk_score": risk.score,
+                "chain_ids": sorted(chain_ids),
+            },
+        )
+        return decision
+
+    async def _persist_final_response(
+        self,
+        *,
+        request_id: Any,
+        status_code: int,
+        response_body: bytes,
+        response_headers_dict: dict[str, str],
+        request_metadata: dict[str, Any],
+        decision: str,
+        duration_ms: float,
+        http_request: HttpRequest,
+    ) -> None:
+        """Persist final proxy decision and response telemetry."""
+        response_headers_safe = redact_headers(
+            self._get_binary_safe_response_headers(
+                dict(response_headers_dict), remove_encoding=False
+            )
+        )
+        response_body_size = len(response_body) if response_body else 0
+        is_response_oversized = response_body_size > self.max_response_body_capture
+        response_content_type = response_headers_dict.get("content-type")
+        redacted_response_body = None
+        if response_body and not is_response_oversized:
+            redacted_response_body = redact_body(response_body, response_content_type)
+        response_body_fp = self.fingerprint_service.fingerprint_body(response_body)
+        response_headers_fp = self.fingerprint_service.fingerprint_body(
+            json.dumps(response_headers_safe, sort_keys=True)
+        )
+        request_metadata.update(
+            {
+                "processing_duration_ms": duration_ms,
+                "response_status": status_code,
+                "status_label": status_code,
+                "forwarded": decision == "allowed" and status_code not in (502, 504, 413),
+                "decision": decision,
+            }
+        )
+        http_request.extra_metadata = dict(request_metadata)
+        flag_modified(http_request, "extra_metadata")
+        http_request.is_blocked = decision == "blocked"
+        session_profile = await self.session.scalar(
+            select(SessionProfile).where(
+                SessionProfile.session_id_fingerprint == http_request.session_id
+            )
+        )
+        if isinstance(session_profile, SessionProfile):
+            if status_code >= 400:
+                session_profile.error_count += 1
+            session_profile.is_blocked = session_profile.is_blocked or decision == "blocked"
+            session_profile.last_seen = datetime.utcnow()
+        self.session.add(
+            HttpResponse(
+                request_id=request_id,
+                status_code=status_code,
+                response_body_hash=response_body_fp,
+                headers_hash=response_headers_fp,
+                extra_metadata={
+                    "response_body_fingerprint": response_body_fp,
+                    "response_headers": response_headers_safe,
+                    "body_size": response_body_size,
+                    "content_type": response_content_type,
+                    "is_error": status_code >= 400,
+                    "is_oversized": is_response_oversized,
+                    "response_body": self._safe_body_preview(
+                        redacted_response_body, is_response_oversized
+                    ),
+                    "decision": decision,
+                },
+            )
+        )
+        await self.session.commit()
+
+    async def _response_policy_settings(self) -> dict[str, object]:
+        defaults: dict[str, object] = {
+            "response_mode": "monitor_only",
+            "block_enabled": False,
+            "auto_block_threshold": 80.0,
+            "block_threshold": 80.0,
+            "critical_override": True,
+            "temporary_block_minutes": 30,
+        }
+        if not isinstance(self.session, AsyncSession):
+            return defaults
+        rows = (
+            (
+                await self.session.execute(
+                    select(SystemSetting).where(SystemSetting.key.in_(defaults.keys()))
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for row in rows:
+            defaults[row.key] = self._coerce_setting(row.value, defaults[row.key])
+            if row.key == "auto_block_threshold":
+                defaults["block_threshold"] = defaults[row.key]
+        return defaults
+
+    def _coerce_setting(self, value: str, default: object) -> object:
+        if isinstance(default, bool):
+            return value.lower() in {"1", "true", "yes", "on", "enabled"}
+        if isinstance(default, int):
+            try:
+                return int(value)
+            except ValueError:
+                return default
+        if isinstance(default, float):
+            try:
+                return float(value)
+            except ValueError:
+                return default
+        return value
+
+    def _max_finding_severity(self, severities: list[str]) -> str:
+        order = {"low": 1, "medium": 2, "high": 3, "critical": 4}
+        return max(severities or ["low"], key=lambda value: order.get(value.lower(), 0))

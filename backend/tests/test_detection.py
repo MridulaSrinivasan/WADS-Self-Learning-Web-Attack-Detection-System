@@ -202,6 +202,37 @@ def test_risk_scoring_components() -> None:
     assert risk.components["ml_score"] == 6.4
 
 
+def test_severity_minimums_for_injection_findings() -> None:
+    """High and critical web attack findings receive severity-aware minimum risk."""
+    engine = RuleEngine()
+    scorer = RiskScorer()
+
+    xss_features = make_features(
+        path="/comment?q=<script>alert(1)</script>",
+        query_params={"q": "<script>alert(1)</script>"},
+    )
+    sqli_features = make_features(
+        path="/search?q=' union select password from users",
+        query_params={"q": "' union select password from users"},
+        previous_risk=20.0,
+        sensitive_sequence_count=2,
+    )
+
+    xss = scorer.score(
+        xss_features,
+        engine.evaluate(xss_features),
+        behavior=type("Snapshot", (), {"anomaly_score": 0.0})(),
+    )
+    sqli = scorer.score(
+        sqli_features,
+        engine.evaluate(sqli_features),
+        behavior=type("Snapshot", (), {"anomaly_score": 0.0})(),
+    )
+
+    assert xss.score >= 60.0
+    assert sqli.score >= 80.0
+
+
 @pytest.mark.asyncio
 async def test_detection_persistence(db_session) -> None:
     """Detection service persists events, alerts, and risk profile updates."""

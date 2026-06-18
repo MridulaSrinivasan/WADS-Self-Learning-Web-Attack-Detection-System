@@ -191,6 +191,47 @@ async def test_monitor_only_mode_logs_without_blocking(db_session):
 
 
 @pytest.mark.asyncio
+async def test_response_modes_thresholds_and_critical_override(db_session):
+    """Configurable response modes change decisions without blocking protected traffic."""
+    context = ResponseContext(
+        session_fingerprint="session-a",
+        source_fingerprint="source-a",
+        path="/search",
+        risk_score=85.0,
+        severity="high",
+    )
+    monitor = await DefensiveResponseService(
+        db_session,
+        default_mode=ResponseMode.MONITOR_ONLY,
+        block_enabled=True,
+    ).apply(context)
+    blocker = await DefensiveResponseService(
+        db_session,
+        default_mode=ResponseMode.TEMPORARY_BLOCK,
+        block_enabled=True,
+        block_threshold=80.0,
+    ).apply(context)
+    protected = await DefensiveResponseService(
+        db_session,
+        default_mode=ResponseMode.STRICT,
+        block_enabled=True,
+        block_threshold=10.0,
+    ).apply(
+        ResponseContext(
+            session_fingerprint="session-b",
+            source_fingerprint="source-b",
+            path="/api/v1/health",
+            risk_score=100.0,
+            severity="critical",
+        )
+    )
+
+    assert monitor.mode == ResponseMode.MONITOR
+    assert blocker.mode == ResponseMode.TEMP_SOURCE_BLOCK
+    assert protected.mode == ResponseMode.MONITOR
+
+
+@pytest.mark.asyncio
 async def test_temp_block_and_expiration(db_session):
     """Temporary blocks expire automatically and are audited."""
     service = DefensiveResponseService(

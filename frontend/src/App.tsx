@@ -25,7 +25,7 @@ import {
   Wifi,
   WifiOff,
 } from 'lucide-react'
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import {
   Bar,
   BarChart,
@@ -102,6 +102,26 @@ function DashboardApp() {
   const [savedFilter, setSavedFilter] = useState('All')
   const [paused, setPaused] = useState(false)
   const socket = useDashboardSocket(paused)
+  const client = useQueryClient()
+
+  useEffect(() => {
+    const latest = socket.events[0]
+    if (!latest) return
+    const affected: Record<string, string[][]> = {
+      traffic_created: [['summary'], ['requests']],
+      alert_created: [['summary'], ['alerts']],
+      risk_updated: [['summary'], ['sessions'], ['entity-risks'], ['requests']],
+      attack_chain_updated: [['summary'], ['chains']],
+      response_action_created: [['summary'], ['response-actions'], ['actions'], ['audits']],
+      block_created: [['summary'], ['entity-risks'], ['sessions'], ['actions'], ['audits']],
+      block_updated: [['summary'], ['entity-risks'], ['sessions'], ['actions'], ['audits']],
+      settings_updated: [['settings'], ['actions'], ['audits']],
+      notification_read: [['settings']],
+    }
+    affected[latest.type]?.forEach((queryKey) => {
+      void client.invalidateQueries({ queryKey })
+    })
+  }, [client, socket.events])
 
   return (
     <div className="min-h-screen bg-zinc-950 text-zinc-100">
@@ -246,15 +266,20 @@ function ConnectionIndicator({ status }: { status: string }) {
 
 function NotificationCenter({ events }: { events: WebSocketEvent[] }) {
   const [open, setOpen] = useState(false)
+  const [readAt, setReadAt] = useState<string | null>(null)
+  const unread = readAt ? events.filter((event) => event.timestamp > readAt) : events
   return (
     <div className="relative">
       <button className="relative rounded border border-zinc-800 bg-zinc-900 p-2 text-zinc-300 hover:bg-zinc-800" onClick={() => setOpen((value) => !value)} aria-label="Notifications">
         <Bell className="h-4 w-4" />
-        {events.length ? <span className="absolute -right-1 -top-1 h-4 min-w-4 rounded-full bg-red-600 px-1 text-[10px] text-white">{events.length}</span> : null}
+        {unread.length ? <span className="absolute -right-1 -top-1 h-4 min-w-4 rounded-full bg-red-600 px-1 text-[10px] text-white">{unread.length}</span> : null}
       </button>
       {open ? (
         <div className="absolute right-0 mt-2 w-80 border border-zinc-800 bg-zinc-950 p-3 shadow-xl">
-          <p className="mb-2 text-sm font-semibold">Notifications</p>
+          <div className="mb-2 flex items-center justify-between">
+            <p className="text-sm font-semibold">Notifications</p>
+            <button className="btn" onClick={() => setReadAt(new Date().toISOString())}>Mark read</button>
+          </div>
           {events.length === 0 ? <EmptyState title="No events received" /> : null}
           <div className="max-h-96 space-y-2 overflow-y-auto">
             {events.slice(0, 10).map((event, index) => (
@@ -274,9 +299,11 @@ function NotificationCenter({ events }: { events: WebSocketEvent[] }) {
 }
 
 function DemoNotice() {
+  const demo = useQuery({ queryKey: ['requests', 'demo-banner'], queryFn: () => api.requests({ limit: 1, origin: 'demo_seed' }), refetchInterval: 30000 })
+  if (!demo.data?.total) return null
   return (
     <div className="mb-4 border border-amber-900 bg-amber-950/30 px-3 py-2 text-sm text-amber-200">
-      Demo seed data is shown only when it exists in the backend database. This dashboard does not generate fake or randomly changing data.
+      Demo seed data is present and clearly marked. Live proxy records are labeled separately.
     </div>
   )
 }
@@ -360,13 +387,13 @@ function LiveTraffic({ query, paused, setPaused, events }: { query: string; paus
     { key: 'time', header: 'Time', render: (row) => formatTime(row.timestamp) },
     { key: 'method', header: 'Method', render: (row) => <MethodBadge method={row.method} /> },
     { key: 'path', header: 'Path', render: (row) => row.path },
-    { key: 'status', header: 'Status', render: (row) => <StatusBadge status={Number(row.metadata?.response_status ?? 0)} /> },
+    { key: 'status', header: 'Status', render: (row) => <StatusBadge status={trafficStatus(row)} /> },
     { key: 'duration', header: 'Duration', render: (row) => `${Number(row.metadata?.processing_duration_ms ?? 0).toFixed(1)} ms` },
     { key: 'size', header: 'Size', render: (row) => `${row.metadata?.body_size ?? 0}` },
     { key: 'session', header: 'Session', render: (row) => short(row.session_id) },
     { key: 'source', header: 'Source', render: (row) => short(row.source_ip_fingerprint) },
     { key: 'risk', header: 'Risk', render: (row) => <RiskBadge value={row.risk_score} /> },
-    { key: 'decision', header: 'Decision', render: (row) => <Badge tone={row.is_blocked ? 'bad' : 'good'}>{row.is_blocked ? 'blocked' : 'allowed'}</Badge> },
+    { key: 'decision', header: 'Decision', render: (row) => <Badge tone={(row.decision ?? (row.is_blocked ? 'blocked' : 'allowed')) === 'blocked' ? 'bad' : 'good'}>{row.decision ?? (row.is_blocked ? 'blocked' : 'allowed')}</Badge> },
   ]
   return (
     <PageFrame title="Live Traffic" action={<button className="btn" onClick={() => setPaused(!paused)}>{paused ? <Play className="h-4 w-4" /> : <Pause className="h-4 w-4" />}{paused ? 'Resume' : 'Pause'}</button>}>
@@ -413,8 +440,16 @@ function AlertsPage({ query }: { query: string }) {
 
 function ChainsPage({ query }: { query: string }) {
   const [selected, setSelected] = useState<AttackChain | null>(null)
+  const client = useQueryClient()
   const chains = useQuery({ queryKey: ['chains', query], queryFn: () => api.chains({ limit: 100, sort: '-last_seen' }), refetchInterval: 15000 })
   const detail = useQuery({ queryKey: ['chain-detail', selected?.id], queryFn: () => api.chain(selected?.id || ''), enabled: Boolean(selected?.id) })
+  const update = useMutation({
+    mutationFn: ({ id, status }: { id: string; status: string }) => api.updateChain(id, { status, notes: `Updated from dashboard at ${new Date().toISOString()}` }),
+    onSuccess: () => {
+      void client.invalidateQueries({ queryKey: ['chains'] })
+      void client.invalidateQueries({ queryKey: ['chain-detail'] })
+    },
+  })
   const rows = filterRows(chains.data?.items ?? [], query, ['title', 'source_entity_fingerprint', 'severity', 'status'])
   return (
     <PageFrame title="Attack Chains">
@@ -424,6 +459,14 @@ function ChainsPage({ query }: { query: string }) {
       {selected ? (
         <Drawer title="Attack chain details" onClose={() => setSelected(null)}>
           {detail.isLoading ? <LoadingSkeleton rows={4} /> : <ChainDetail chain={detail.data || selected} />}
+          <div className="mt-4 flex flex-wrap gap-2">
+            {['active', 'investigating', 'closed'].map((status) => (
+              <button key={status} className="btn" onClick={() => update.mutate({ id: selected.id, status })} disabled={update.isPending}>
+                {update.isPending ? <Spinner /> : null}
+                {status}
+              </button>
+            ))}
+          </div>
         </Drawer>
       ) : null}
     </PageFrame>
@@ -431,8 +474,18 @@ function ChainsPage({ query }: { query: string }) {
 }
 
 function RiskPage({ query }: { query: string }) {
+  const client = useQueryClient()
   const sessions = useQuery({ queryKey: ['sessions'], queryFn: () => api.sessions({ limit: 100, sort: '-risk_score' }), refetchInterval: 15000 })
   const entities = useQuery({ queryKey: ['entity-risks'], queryFn: () => api.entityRisks({ limit: 100, sort: '-risk_score' }), refetchInterval: 15000 })
+  const refreshRisk = () => {
+    void client.invalidateQueries({ queryKey: ['entity-risks'] })
+    void client.invalidateQueries({ queryKey: ['sessions'] })
+    void client.invalidateQueries({ queryKey: ['actions'] })
+  }
+  const block = useMutation({ mutationFn: (entity: string) => api.block({ entity_fingerprint: entity, reason: 'dashboard block', minutes: 30 }), onSuccess: refreshRisk })
+  const unblock = useMutation({ mutationFn: (entity: string) => api.unblock(entity), onSuccess: refreshRisk })
+  const allow = useMutation({ mutationFn: (entity: string) => api.allowListEntity(entity), onSuccess: refreshRisk })
+  const removeAllow = useMutation({ mutationFn: (entity: string) => api.removeAllowListEntity(entity), onSuccess: refreshRisk })
   const sessionRows = filterRows(sessions.data?.items ?? [], query, ['session_id_fingerprint'])
   const entityRows = filterRows(entities.data?.items ?? [], query, ['entity_fingerprint', 'entity_type'])
   return (
@@ -442,7 +495,7 @@ function RiskPage({ query }: { query: string }) {
           {sessions.isLoading ? <LoadingSkeleton /> : <SessionTable rows={sessionRows} />}
         </Section>
         <Section title="Entities">
-          {entities.isLoading ? <LoadingSkeleton /> : <EntityTable rows={entityRows} />}
+          {entities.isLoading ? <LoadingSkeleton /> : <EntityTable rows={entityRows} onBlock={(entity) => block.mutate(entity)} onUnblock={(entity) => unblock.mutate(entity)} onAllow={(entity) => allow.mutate(entity)} onRemoveAllow={(entity) => removeAllow.mutate(entity)} />}
         </Section>
       </div>
     </PageFrame>
@@ -471,9 +524,28 @@ function RulesPage({ query }: { query: string }) {
 
 function ModelsPage({ query }: { query: string }) {
   const [selected, setSelected] = useState<ModelArtifact | null>(null)
+  const client = useQueryClient()
+  const [message, setMessage] = useState<string | null>(null)
   const models = useQuery({ queryKey: ['models'], queryFn: () => api.models({ limit: 100 }) })
   const metrics = useQuery({ queryKey: ['model-metrics', selected?.id], queryFn: () => api.modelMetrics(selected?.id || ''), enabled: Boolean(selected) })
   const runs = useQuery({ queryKey: ['training-runs'], queryFn: () => api.trainingRuns({ limit: 100 }) })
+  const refreshModels = () => void client.invalidateQueries({ queryKey: ['models'] })
+  const activate = useMutation({
+    mutationFn: (id: string) => api.activateModel(id),
+    onSuccess: () => {
+      setMessage('Model activated')
+      refreshModels()
+    },
+    onError: (error) => setMessage(error instanceof Error ? error.message : 'Activation failed'),
+  })
+  const rollback = useMutation({
+    mutationFn: (id: string) => api.rollbackModel(id),
+    onSuccess: () => {
+      setMessage('Model rolled back')
+      refreshModels()
+    },
+    onError: (error) => setMessage(error instanceof Error ? error.message : 'Rollback failed'),
+  })
   const rows = filterRows(models.data?.items ?? [], query, ['model_name', 'version', 'model_type', 'status'])
   const columns: Column<ModelArtifact>[] = [
     { key: 'name', header: 'Model', render: (row) => row.model_name },
@@ -485,6 +557,7 @@ function ModelsPage({ query }: { query: string }) {
   ]
   return (
     <PageFrame title="Models">
+      {message ? <div className="mb-3 border border-cyan-800 bg-cyan-950/40 px-3 py-2 text-sm text-cyan-200">{message}</div> : null}
       <DataTable rows={rows} columns={columns} onRowClick={setSelected} empty="No model registry rows" />
       <Section title="Training history">
         <TrainingRunTable rows={runs.data?.items ?? []} />
@@ -495,8 +568,15 @@ function ModelsPage({ query }: { query: string }) {
           <Section title="Real metrics">
             {metrics.isLoading ? <LoadingSkeleton /> : <MetricTable rows={metrics.data?.items ?? []} />}
           </Section>
-          <div className="mt-4 border border-zinc-800 p-3 text-sm text-zinc-400">
-            Activation and rollback are available in the backend registry layer; API write endpoints for promotion are pending.
+          <div className="mt-4 flex flex-wrap gap-2">
+            <button className="btn" onClick={() => activate.mutate(selected.id)} disabled={activate.isPending || selected.is_active}>
+              {activate.isPending ? <Spinner /> : null}
+              Activate
+            </button>
+            <button className="btn" onClick={() => rollback.mutate(selected.id)} disabled={rollback.isPending || !selected.is_active}>
+              {rollback.isPending ? <Spinner /> : null}
+              Rollback
+            </button>
           </div>
         </Drawer>
       ) : null}
@@ -547,16 +627,60 @@ function HealthPage({ events }: { events: WebSocketEvent[] }) {
 }
 
 function SettingsPage({ query }: { query: string }) {
+  const client = useQueryClient()
+  const [drafts, setDrafts] = useState<Record<string, string>>({})
+  const [message, setMessage] = useState<string | null>(null)
   const settings = useQuery({ queryKey: ['settings'], queryFn: api.settings })
+  const save = useMutation({
+    mutationFn: ({ key, value }: { key: string; value: string }) => api.updateSetting(key, value),
+    onSuccess: () => {
+      setMessage('Setting saved')
+      void client.invalidateQueries({ queryKey: ['settings'] })
+    },
+    onError: (error) => setMessage(error instanceof Error ? error.message : 'Setting save failed'),
+  })
+  const reset = useMutation({
+    mutationFn: api.resetSettings,
+    onSuccess: () => {
+      setDrafts({})
+      setMessage('Defaults restored')
+      void client.invalidateQueries({ queryKey: ['settings'] })
+    },
+    onError: (error) => setMessage(error instanceof Error ? error.message : 'Reset failed'),
+  })
   const rows = filterRows(settings.data?.items ?? [], query, ['key', 'description'])
   return (
-    <PageFrame title="Settings">
+    <PageFrame title="Settings" action={<button className="btn" onClick={() => reset.mutate()} disabled={reset.isPending}>{reset.isPending ? <Spinner /> : null}Reset defaults</button>}>
+      {message ? <div className="mb-3 border border-cyan-800 bg-cyan-950/40 px-3 py-2 text-sm text-cyan-200">{message}</div> : null}
       <DataTable
         rows={rows}
         columns={[
           { key: 'key', header: 'Key', render: (row) => row.key },
-          { key: 'value', header: 'Value', render: (row) => maskSetting(row) },
+          {
+            key: 'value',
+            header: 'Value',
+            render: (row) =>
+              isSecretSetting(row) ? (
+                maskSetting(row)
+              ) : (
+                <input
+                  className="h-8 w-full min-w-40 rounded border border-zinc-800 bg-zinc-900 px-2 text-sm"
+                  value={drafts[row.key] ?? row.value}
+                  onChange={(event) => setDrafts((current) => ({ ...current, [row.key]: event.target.value }))}
+                />
+              ),
+          },
           { key: 'description', header: 'Description', render: (row) => row.description || '' },
+          {
+            key: 'save',
+            header: 'Save',
+            render: (row) => (
+              <button className="btn" onClick={() => save.mutate({ key: row.key, value: drafts[row.key] ?? row.value })} disabled={save.isPending || isSecretSetting(row)}>
+                {save.isPending ? <Spinner /> : null}
+                Save
+              </button>
+            ),
+          },
         ]}
         empty="No settings"
       />
@@ -636,7 +760,19 @@ function SessionTable({ rows }: { rows: SessionProfile[] }) {
   )
 }
 
-function EntityTable({ rows }: { rows: EntityRisk[] }) {
+function EntityTable({
+  rows,
+  onBlock,
+  onUnblock,
+  onAllow,
+  onRemoveAllow,
+}: {
+  rows: EntityRisk[]
+  onBlock?: (entity: string) => void
+  onUnblock?: (entity: string) => void
+  onAllow?: (entity: string) => void
+  onRemoveAllow?: (entity: string) => void
+}) {
   return (
     <DataTable
       rows={rows}
@@ -646,6 +782,19 @@ function EntityTable({ rows }: { rows: EntityRisk[] }) {
         { key: 'risk', header: 'Risk', render: (row) => <RiskBadge value={row.risk_score} /> },
         { key: 'allow', header: 'Allow-list', render: (row) => <Badge tone={row.is_whitelisted ? 'good' : 'neutral'}>{row.is_whitelisted ? 'yes' : 'no'}</Badge> },
         { key: 'block', header: 'Blocked', render: (row) => <Badge tone={row.is_blacklisted ? 'bad' : 'neutral'}>{row.is_blacklisted ? 'yes' : 'no'}</Badge> },
+        {
+          key: 'actions',
+          header: 'Actions',
+          render: (row) => (
+            <div className="flex flex-wrap gap-1">
+              <button className="btn" onClick={() => onBlock?.(row.entity_fingerprint)}>Block</button>
+              <button className="btn" onClick={() => onUnblock?.(row.entity_fingerprint)}>Unblock</button>
+              <button className="btn" onClick={() => (row.is_whitelisted ? onRemoveAllow?.(row.entity_fingerprint) : onAllow?.(row.entity_fingerprint))}>
+                {row.is_whitelisted ? 'Remove allow' : 'Allow-list'}
+              </button>
+            </div>
+          ),
+        },
       ]}
       empty="No entity risk rows"
     />
@@ -845,6 +994,16 @@ function formatTime(value: string) {
   return date.toLocaleString()
 }
 
+function trafficStatus(row: TrafficRequest): string | number {
+  const metadataStatus = row.metadata?.response_status
+  if (typeof row.status_label === 'string' || typeof row.status_label === 'number') {
+    return row.status_label
+  }
+  if (typeof row.response_status === 'number') return row.response_status
+  if (typeof metadataStatus === 'string' || typeof metadataStatus === 'number') return metadataStatus
+  return 'connection error'
+}
+
 function severityTone(value: string): 'neutral' | 'good' | 'warn' | 'bad' | 'info' {
   const normalized = value.toLowerCase()
   if (normalized.includes('critical') || normalized.includes('high')) return 'bad'
@@ -868,9 +1027,13 @@ function safeJson(data: unknown) {
 }
 
 function maskSetting(row: SystemSetting) {
-  const key = row.key.toLowerCase()
-  if (['password', 'token', 'secret', 'key', 'cookie', 'jwt'].some((part) => key.includes(part))) return '[REDACTED]'
+  if (isSecretSetting(row)) return '[REDACTED]'
   return row.value
+}
+
+function isSecretSetting(row: SystemSetting) {
+  const key = row.key.toLowerCase()
+  return ['password', 'token', 'secret', 'cookie', 'jwt'].some((part) => key.includes(part))
 }
 
 export default App

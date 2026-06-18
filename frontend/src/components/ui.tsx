@@ -24,7 +24,15 @@ export function MethodBadge({ method }: { method: string }) {
 
 export function StatusBadge({ status }: { status: number | string }) {
   const numeric = typeof status === 'number' ? status : Number(status)
-  const tone = numeric >= 500 ? 'bad' : numeric >= 400 ? 'warn' : numeric >= 300 ? 'info' : 'good'
+  const tone = Number.isNaN(numeric)
+    ? 'bad'
+    : numeric >= 500
+      ? 'bad'
+      : numeric >= 400
+        ? 'warn'
+        : numeric >= 300
+          ? 'info'
+          : 'good'
   return <Badge tone={tone}>{status}</Badge>
 }
 

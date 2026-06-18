@@ -19,6 +19,7 @@ SENSITIVE_ENDPOINT_MARKERS = (
     "/backup",
     "/reset",
 )
+SEVERITY_MINIMUMS = {"medium": 35.0, "high": 60.0, "critical": 80.0}
 
 
 @dataclass(frozen=True)
@@ -43,6 +44,7 @@ class RiskScorer:
     ) -> RiskScore:
         """Return an explainable 0-100 risk score."""
         rule_component = 0.0
+        severity_floor = 0.0
         if findings:
             weighted = [
                 SEVERITY_WEIGHTS.get(finding.severity.lower(), 25.0) * finding.confidence
@@ -51,22 +53,31 @@ class RiskScorer:
             rule_component = min(max(weighted), 100.0)
             if len(findings) > 1:
                 rule_component = min(rule_component + (len(findings) - 1) * 5.0, 100.0)
+            severity_floor = max(
+                SEVERITY_MINIMUMS.get(finding.severity.lower(), 0.0) + (finding.confidence * 5.0)
+                for finding in findings
+            )
 
         endpoint_component = 15.0 if self._is_sensitive_endpoint(features.normalized_path) else 0.0
         repeated_failure_component = min(features.auth_failure_count * 4.0, 20.0)
+        repeated_attack_component = min(max(len(findings) - 1, 0) * 8.0, 20.0)
+        chain_component = min(features.sensitive_sequence_count * 8.0, 20.0)
         ml_component = min(max(features.ml_score or 0.0, 0.0), 100.0)
 
         components = {
-            "rule_score": rule_component * 0.42,
+            "rule_score": rule_component * 0.55,
             "behavior_score": behavior.anomaly_score * 0.22,
             "session_history": min(features.previous_risk, 100.0) * 0.12,
             "entity_history": min(entity_history, 100.0) * 0.08,
             "endpoint_sensitivity": endpoint_component,
             "repeated_failures": repeated_failure_component,
+            "repeated_attacks": repeated_attack_component,
+            "chain_context": chain_component,
             "analyst_feedback": analyst_feedback_adjustment,
             "ml_score": ml_component * 0.08,
         }
-        score = max(0.0, min(sum(components.values()), 100.0))
+        score = max(severity_floor, min(sum(components.values()), 100.0))
+        score = max(0.0, min(score, 100.0))
         return RiskScore(
             score=round(score, 2), components={k: round(v, 2) for k, v in components.items()}
         )

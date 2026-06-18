@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket
 from pydantic import BaseModel, Field
 from sqlalchemy import asc, desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from app.api.dependencies import get_db, require_admin, require_analyst
 from app.core.config import get_settings
@@ -30,6 +31,7 @@ from app.models import (
     HttpResponse,
     ModelArtifact,
     ModelMetric,
+    ModelStatus,
     ResponseActionLog,
     SessionProfile,
     SystemSetting,
@@ -105,7 +107,33 @@ class RuleToggle(BaseModel):
     enabled: bool
 
 
+class ChainAction(BaseModel):
+    """Attack-chain mutation payload."""
+
+    status: Optional[str] = None
+    notes: Optional[str] = None
+
+
 RULE_STATE: dict[str, bool] = {rule.rule_id: rule.enabled for rule in default_rules()}
+DEFAULT_SETTINGS: dict[str, tuple[str, str, str]] = {
+    "response_mode": ("monitor_only", "enum", "Response mode"),
+    "block_enabled": ("false", "bool", "Enable automatic blocking"),
+    "auto_block_threshold": ("80", "float", "Risk score required before automatic blocking"),
+    "block_threshold": ("80", "float", "Risk score required before blocking"),
+    "critical_override": ("true", "bool", "Allow critical detections to override threshold"),
+    "temporary_block_minutes": ("30", "int", "Temporary block duration"),
+    "risk_low_threshold": ("29", "int", "Low risk threshold"),
+    "risk_medium_threshold": ("59", "int", "Medium risk threshold"),
+    "risk_high_threshold": ("79", "int", "High risk threshold"),
+    "rate_limit_per_minute": ("120", "int", "Rate limit threshold"),
+    "correlation_window_minutes": ("30", "int", "Attack-chain correlation window"),
+    "brute_force_threshold": ("5", "int", "Failed-auth brute-force threshold"),
+    "enumeration_threshold": ("20", "int", "Endpoint enumeration threshold"),
+    "retention_days": ("30", "int", "Telemetry retention period"),
+    "websocket_enabled": ("true", "bool", "Publish dashboard WebSocket events"),
+    "demo_data_visible": ("true", "bool", "Show demo seed records"),
+}
+RESPONSE_MODES = {"monitor_only", "alert_only", "rate_limit", "temporary_block", "strict"}
 
 
 @router.post("/auth/login", response_model=TokenResponse)
@@ -153,6 +181,7 @@ async def list_requests(
     offset: int = Query(0, ge=0),
     method: Optional[str] = None,
     session: Optional[str] = None,
+    origin: Optional[str] = None,
     sort: str = "-timestamp",
     db: AsyncSession = Depends(get_db),
 ) -> Page:
@@ -162,7 +191,21 @@ async def list_requests(
         filters.append(HttpRequest.method == method.upper())
     if session:
         filters.append(HttpRequest.session_id == session)
-    return await _page(db, HttpRequest, _safe_request, filters, sort, limit, offset)
+    if origin:
+        if origin == "demo_seed":
+            filters.append(HttpRequest.extra_metadata["demo"].as_boolean().is_(True))
+        else:
+            filters.append(HttpRequest.extra_metadata["record_origin"].as_string() == origin)
+    return await _page(
+        db,
+        HttpRequest,
+        _safe_request,
+        filters,
+        sort,
+        limit,
+        offset,
+        options=[selectinload(HttpRequest.responses)],
+    )
 
 
 @router.get("/traffic/responses", response_model=Page)
@@ -255,6 +298,59 @@ async def list_entity_risks(
     return await _page(db, EntityRisk, _safe_entity, filters, sort, limit, offset)
 
 
+@router.post("/entity-risks/{entity_fingerprint}/allow-list")
+async def allow_list_entity(
+    entity_fingerprint: str,
+    db: AsyncSession = Depends(get_db),
+    user: dict[str, Any] = Depends(require_analyst),
+) -> dict[str, Any]:
+    entity = await db.scalar(
+        select(EntityRisk).where(EntityRisk.entity_fingerprint == entity_fingerprint)
+    )
+    now = datetime.utcnow()
+    if not isinstance(entity, EntityRisk):
+        entity = EntityRisk(
+            entity_fingerprint=entity_fingerprint,
+            entity_type="SOURCE",
+            risk_score=0.0,
+            is_whitelisted=True,
+            is_blacklisted=False,
+            first_seen=now,
+            last_seen=now,
+            extra_metadata={},
+        )
+        db.add(entity)
+    else:
+        entity.is_whitelisted = True
+        entity.is_blacklisted = False
+        entity.last_seen = now
+    _audit(db, "ENTITY_ALLOW_LIST", "entity", entity_fingerprint, user, {})
+    await db.commit()
+    await db.refresh(entity)
+    await websocket_manager.broadcast("block_updated", _safe_entity(entity))
+    return _safe_entity(entity)
+
+
+@router.post("/entity-risks/{entity_fingerprint}/remove-allow-list")
+async def remove_allow_list_entity(
+    entity_fingerprint: str,
+    db: AsyncSession = Depends(get_db),
+    user: dict[str, Any] = Depends(require_analyst),
+) -> dict[str, Any]:
+    entity = await db.scalar(
+        select(EntityRisk).where(EntityRisk.entity_fingerprint == entity_fingerprint)
+    )
+    if not isinstance(entity, EntityRisk):
+        raise HTTPException(status_code=404, detail={"error": "entity_not_found"})
+    entity.is_whitelisted = False
+    entity.last_seen = datetime.utcnow()
+    _audit(db, "ENTITY_REMOVE_ALLOW_LIST", "entity", entity_fingerprint, user, {})
+    await db.commit()
+    await db.refresh(entity)
+    await websocket_manager.broadcast("block_updated", _safe_entity(entity))
+    return _safe_entity(entity)
+
+
 @router.get("/attack-chains", response_model=Page)
 async def list_attack_chains(
     limit: int = Query(50, ge=1, le=500),
@@ -285,6 +381,33 @@ async def chain_detail(chain_id: UUID, db: AsyncSession = Depends(get_db)) -> di
     )
     data = _safe_chain(chain)
     data["stages"] = [_safe_stage(stage) for stage in stages]
+    return data
+
+
+@router.post("/attack-chains/{chain_id}")
+async def mutate_chain(
+    chain_id: UUID,
+    payload: ChainAction,
+    db: AsyncSession = Depends(get_db),
+    user: dict[str, Any] = Depends(require_analyst),
+) -> dict[str, Any]:
+    chain = await db.get(AttackChain, chain_id)
+    if not isinstance(chain, AttackChain):
+        raise HTTPException(status_code=404, detail={"error": "chain_not_found"})
+    if payload.status:
+        if payload.status not in {"active", "investigating", "closed"}:
+            raise HTTPException(status_code=400, detail={"error": "invalid_chain_status"})
+        chain.status = payload.status
+    metadata = dict(chain.extra_metadata or {})
+    if payload.notes:
+        metadata["analyst_notes"] = payload.notes
+    chain.extra_metadata = metadata
+    chain.last_seen = datetime.utcnow()
+    _audit(db, "ATTACK_CHAIN_UPDATE", "attack_chain", str(chain_id), user, metadata)
+    await db.commit()
+    await db.refresh(chain)
+    data = _safe_chain(chain)
+    await websocket_manager.broadcast("attack_chain_updated", data)
     return data
 
 
@@ -409,6 +532,60 @@ async def model_metrics(
     )
 
 
+@router.post("/models/{model_id}/activate")
+async def activate_model(
+    model_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    user: dict[str, Any] = Depends(require_admin),
+) -> dict[str, Any]:
+    model = await db.get(ModelArtifact, model_id)
+    if not isinstance(model, ModelArtifact):
+        raise HTTPException(status_code=404, detail={"error": "model_not_found"})
+    metric_count = await db.scalar(
+        select(func.count(ModelMetric.id)).where(ModelMetric.model_id == model_id)
+    )
+    training_count = await db.scalar(
+        select(func.count(TrainingRun.id)).where(TrainingRun.model_id == model_id)
+    )
+    if not metric_count or not training_count or (model.extra_metadata or {}).get("demo_seed"):
+        raise HTTPException(status_code=409, detail={"error": "real_trained_model_required"})
+    active_models = (
+        (await db.execute(select(ModelArtifact).where(ModelArtifact.is_active.is_(True))))
+        .scalars()
+        .all()
+    )
+    for active in active_models:
+        active.is_active = False
+        active.status = ModelStatus.ARCHIVED
+    model.is_active = True
+    model.status = ModelStatus.ACTIVE
+    model.updated_at = datetime.utcnow()
+    _audit(db, "MODEL_ACTIVATE", "model", str(model_id), user, {})
+    await db.commit()
+    await db.refresh(model)
+    await websocket_manager.broadcast("model_status", _safe_model(model))
+    return _safe_model(model)
+
+
+@router.post("/models/{model_id}/rollback")
+async def rollback_model(
+    model_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    user: dict[str, Any] = Depends(require_admin),
+) -> dict[str, Any]:
+    model = await db.get(ModelArtifact, model_id)
+    if not isinstance(model, ModelArtifact):
+        raise HTTPException(status_code=404, detail={"error": "model_not_found"})
+    model.is_active = False
+    model.status = ModelStatus.ARCHIVED
+    model.updated_at = datetime.utcnow()
+    _audit(db, "MODEL_ROLLBACK", "model", str(model_id), user, {})
+    await db.commit()
+    await db.refresh(model)
+    await websocket_manager.broadcast("model_status", _safe_model(model))
+    return _safe_model(model)
+
+
 @router.get("/training-runs", response_model=Page)
 async def training_runs(
     limit: int = Query(50, ge=1, le=500),
@@ -467,6 +644,7 @@ async def list_settings(
     offset: int = Query(0, ge=0),
     db: AsyncSession = Depends(get_db),
 ) -> Page:
+    await _ensure_default_settings(db)
     return await _page(db, SystemSetting, _safe_setting, [], "key", limit, offset)
 
 
@@ -477,6 +655,9 @@ async def update_setting(
     db: AsyncSession = Depends(get_db),
     user: dict[str, Any] = Depends(require_admin),
 ) -> dict[str, Any]:
+    if key not in DEFAULT_SETTINGS:
+        raise HTTPException(status_code=400, detail={"error": "unsupported_setting"})
+    _validate_setting_value(key, payload.value)
     setting = await db.scalar(select(SystemSetting).where(SystemSetting.key == key))
     if not isinstance(setting, SystemSetting):
         setting = SystemSetting(
@@ -489,7 +670,34 @@ async def update_setting(
     _audit(db, "SETTING_UPDATE", "setting", key, user, {"key": key})
     await db.commit()
     await db.refresh(setting)
+    await websocket_manager.broadcast("settings_updated", _safe_setting(setting))
     return _safe_setting(setting)
+
+
+@router.post("/settings/reset-defaults")
+async def reset_settings(
+    db: AsyncSession = Depends(get_db),
+    user: dict[str, Any] = Depends(require_admin),
+) -> dict[str, Any]:
+    for key, (value, _, description) in DEFAULT_SETTINGS.items():
+        setting = await db.scalar(select(SystemSetting).where(SystemSetting.key == key))
+        if isinstance(setting, SystemSetting):
+            setting.value = value
+            setting.description = description
+            setting.updated_at = datetime.utcnow()
+        else:
+            db.add(
+                SystemSetting(
+                    key=key,
+                    value=value,
+                    description=description,
+                    extra_metadata={"managed": True},
+                )
+            )
+    _audit(db, "SETTING_RESET_DEFAULTS", "setting", "defaults", user, {})
+    await db.commit()
+    await websocket_manager.broadcast("settings_updated", {"reset": True})
+    return {"status": "reset", "count": len(DEFAULT_SETTINGS)}
 
 
 @router.get("/health")
@@ -521,6 +729,7 @@ async def _page(
     sort: str,
     limit: int,
     offset: int,
+    options: Optional[list[Any]] = None,
 ) -> Page:
     column_name = sort[1:] if sort.startswith("-") else sort
     column = getattr(model, column_name, getattr(model, "created_at", None))
@@ -532,6 +741,8 @@ async def _page(
     for condition in filters:
         stmt = stmt.where(condition)
         count_stmt = count_stmt.where(condition)
+    if options:
+        stmt = stmt.options(*options)
     rows = (await db.execute(stmt.order_by(order).offset(offset).limit(limit))).scalars().all()
     total = await db.scalar(count_stmt)
     return Page(
@@ -576,18 +787,32 @@ def _safe_metadata(metadata: dict[str, Any] | None) -> dict[str, Any]:
 
 
 def _safe_request(row: HttpRequest) -> dict[str, Any]:
+    metadata = _safe_metadata(row.extra_metadata)
+    response_status = metadata.get("response_status")
+    if response_status is None:
+        try:
+            if row.responses:
+                response_status = row.responses[-1].status_code
+        except Exception:
+            response_status = None
     return {
         "id": str(row.id),
         "session_id": row.session_id,
         "method": row.method,
         "path": row.path,
         "url": row.url.split("?", 1)[0],
+        "response_status": response_status,
+        "status_label": response_status if response_status is not None else "connection error",
+        "record_origin": metadata.get(
+            "record_origin", "demo_seed" if metadata.get("demo") is True else "live"
+        ),
+        "decision": metadata.get("decision", "blocked" if row.is_blocked else "allowed"),
         "source_ip_fingerprint": row.source_ip_fingerprint,
         "user_agent_fingerprint": row.user_agent_fingerprint,
         "risk_score": row.risk_score,
         "is_blocked": row.is_blocked,
         "timestamp": row.timestamp.isoformat(),
-        "metadata": _safe_metadata(row.extra_metadata),
+        "metadata": metadata,
     }
 
 
@@ -748,7 +973,53 @@ def _safe_audit(row: AuditLog) -> dict[str, Any]:
 
 
 def _safe_setting(row: SystemSetting) -> dict[str, Any]:
-    return {"id": str(row.id), "key": row.key, "value": row.value, "description": row.description}
+    return {
+        "id": str(row.id),
+        "key": row.key,
+        "value": row.value,
+        "description": row.description,
+        "metadata": _safe_metadata(row.extra_metadata),
+    }
+
+
+async def _ensure_default_settings(db: AsyncSession) -> None:
+    changed = False
+    for key, (value, value_type, description) in DEFAULT_SETTINGS.items():
+        setting = await db.scalar(select(SystemSetting).where(SystemSetting.key == key))
+        if not isinstance(setting, SystemSetting):
+            db.add(
+                SystemSetting(
+                    key=key,
+                    value=value,
+                    description=description,
+                    extra_metadata={"managed": True, "type": value_type},
+                )
+            )
+            changed = True
+    if changed:
+        await db.commit()
+
+
+def _validate_setting_value(key: str, value: str) -> None:
+    _, value_type, _ = DEFAULT_SETTINGS[key]
+    if value_type == "bool" and value.lower() not in {"true", "false"}:
+        raise HTTPException(status_code=400, detail={"error": "expected_boolean"})
+    if value_type == "enum" and key == "response_mode" and value not in RESPONSE_MODES:
+        raise HTTPException(status_code=400, detail={"error": "invalid_response_mode"})
+    if value_type == "int":
+        try:
+            parsed = int(value)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail={"error": "expected_integer"}) from exc
+        if parsed < 0:
+            raise HTTPException(status_code=400, detail={"error": "expected_non_negative"})
+    if value_type == "float":
+        try:
+            parsed_float = float(value)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail={"error": "expected_number"}) from exc
+        if parsed_float < 0 or parsed_float > 100:
+            raise HTTPException(status_code=400, detail={"error": "expected_0_to_100"})
 
 
 def _alert_status(value: str) -> AlertStatus:

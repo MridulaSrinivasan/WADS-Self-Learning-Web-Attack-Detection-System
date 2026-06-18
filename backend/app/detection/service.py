@@ -11,7 +11,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.detection.behavior import BehaviorSnapshot
 from app.detection.features import NormalizedRequestFeatures
 from app.detection.rules import DetectionFinding, RuleEngine
-from app.models import Alert, AlertSeverity, AlertStatus, EntityRisk, SecurityEvent, SessionProfile
+from app.models import (
+    Alert,
+    AlertSeverity,
+    AlertStatus,
+    EntityRisk,
+    HttpRequest,
+    SecurityEvent,
+    SessionProfile,
+)
 from app.risk.scoring import RiskScore, RiskScorer
 
 
@@ -95,6 +103,11 @@ class DetectionService:
                             timestamp=finding.timestamp,
                         )
                     )
+
+            request = await self.session.get(HttpRequest, features.request_id)
+            if isinstance(request, HttpRequest):
+                request.risk_score = max(request.risk_score, risk.score)
+                request.is_blocked = request.is_blocked or risk.score >= 90.0
 
             await self._update_session_risk(features, behavior, risk)
             await self._update_entity_risk(features, risk)
