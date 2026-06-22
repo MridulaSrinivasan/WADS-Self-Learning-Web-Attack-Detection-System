@@ -6,7 +6,7 @@ import math
 import re
 from dataclasses import dataclass, field
 from typing import Any, Optional
-from urllib.parse import unquote, urlparse
+from urllib.parse import unquote_plus, urlparse
 from uuid import UUID
 
 
@@ -25,6 +25,32 @@ STATIC_ASSET_EXTENSIONS = {
     "woff2",
     "map",
 }
+MAX_DETECTION_DECODE_PASSES = 2
+MAX_DETECTION_VALUE_LENGTH = 16384
+
+
+def normalize_detection_value(value: object) -> str:
+    """Return a bounded, detection-only representation of user input.
+
+    Values are URL-decoded at most twice, plus signs are treated as form/query
+    spaces, and whitespace is collapsed. The original safe telemetry remains
+    unchanged and this normalized representation is never executed or rendered.
+    Python's decoder leaves incomplete percent escapes inert and replaces invalid
+    UTF-8 safely, so malformed input cannot escape this function.
+    """
+    normalized = str(value)[:MAX_DETECTION_VALUE_LENGTH]
+    for _ in range(MAX_DETECTION_DECODE_PASSES):
+        decoded = unquote_plus(normalized, encoding="utf-8", errors="replace")
+        if decoded == normalized:
+            break
+        normalized = decoded[:MAX_DETECTION_VALUE_LENGTH]
+    return re.sub(r"\s+", " ", normalized).strip()
+
+
+def _normalized_values(value: object) -> list[str]:
+    if isinstance(value, (list, tuple, set)):
+        return [normalize_detection_value(item) for item in value]
+    return [normalize_detection_value(value)]
 
 
 @dataclass(frozen=True)
@@ -65,20 +91,27 @@ class NormalizedRequestFeatures:
 
     @property
     def searchable_text(self) -> str:
-        """Combine only safe normalized values for rule matching."""
-        query_bits = " ".join(self.parameter_names)
-        value_bits = " ".join(str(value) for value in self.safe_query_values.values())
-        header_bits = " ".join(f"{key}:{value}" for key, value in self.safe_headers.items())
-        body = self.safe_body or ""
+        """Combine a detection-only normalized view without changing telemetry."""
+        query_bits = " ".join(normalize_detection_value(name) for name in self.parameter_names)
+        value_bits = " ".join(
+            item
+            for value in self.safe_query_values.values()
+            for item in _normalized_values(value)
+        )
+        header_bits = " ".join(
+            f"{normalize_detection_value(key)}:{normalize_detection_value(value)}"
+            for key, value in self.safe_headers.items()
+        )
+        body = normalize_detection_value(self.safe_body or "")
         return (
             f"{self.method} {self.normalized_path} {query_bits} {value_bits} {header_bits} {body}"
         )
 
 
 def normalize_path(path: str) -> str:
-    """Return a lowercased, decoded path without query string."""
+    """Return a lowercased, bounded twice-decoded path without a query string."""
     parsed = urlparse(path)
-    decoded = unquote(parsed.path or "/")
+    decoded = normalize_detection_value(parsed.path or "/")
     decoded = re.sub(r"/+", "/", decoded)
     if len(decoded) > 1:
         decoded = decoded.rstrip("/")

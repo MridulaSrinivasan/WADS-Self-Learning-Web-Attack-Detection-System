@@ -9,7 +9,11 @@ import pytest
 from sqlalchemy import select
 
 from app.detection.behavior import BehaviorSnapshot, BehaviorTracker
-from app.detection.features import NormalizedRequestFeatures, build_normalized_features
+from app.detection.features import (
+    NormalizedRequestFeatures,
+    build_normalized_features,
+    normalize_detection_value,
+)
 from app.detection.rules import RuleEngine
 from app.detection.service import DetectionService
 from app.models import Alert, EntityRisk, HttpRequest, SecurityEvent, SessionProfile
@@ -152,6 +156,108 @@ def test_normal_product_search_has_no_ssrf_and_low_risk() -> None:
     assert "ssrf" not in {finding.category for finding in findings}
     assert findings == []
     assert risk.score <= 5.0
+
+
+def test_normal_text_normalizes_without_raising_risk() -> None:
+    """Plus signs and repeated whitespace normalize without creating findings."""
+    features = make_features(
+        path="/api/products/search?q=laptop+stand",
+        query_params={"q": "laptop+stand   for%20home"},
+    )
+    findings = RuleEngine().evaluate(features)
+    risk = RiskScorer().score(features, findings, BehaviorSnapshot())
+
+    assert "laptop stand for home" in features.searchable_text
+    assert features.safe_query_values["q"] == "laptop+stand   for%20home"
+    assert findings == []
+    assert 0.0 <= risk.score <= 5.0
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "%3Cimg%20src%3Dx%20onerror%3Dalert%281%29%3E",
+        "%253Cimg%2520src%253Dx%2520onerror%253Dalert%25281%2529%253E",
+    ],
+)
+def test_single_and_double_encoded_xss_are_detected(payload: str) -> None:
+    """XSS hidden behind one or two encoding layers retains the high-risk floor."""
+    features = make_features(
+        path=f"/api/products/search?q={payload}",
+        query_params={"q": payload},
+    )
+    findings = RuleEngine().evaluate(features)
+    risk = RiskScorer().score(features, findings, BehaviorSnapshot())
+
+    assert "xss" in {finding.category for finding in findings}
+    assert risk.score >= 60.0
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "%27%20OR%20%271%27%3D%271",
+        "%2527%2520OR%2520%25271%2527%253D%25271",
+    ],
+)
+def test_single_and_double_encoded_sqli_are_detected(payload: str) -> None:
+    """SQLi hidden behind one or two encoding layers retains its critical floor."""
+    features = make_features(
+        path=f"/api/products/search?q={payload}",
+        query_params={"q": payload},
+    )
+    findings = RuleEngine().evaluate(features)
+    risk = RiskScorer().score(features, findings, BehaviorSnapshot())
+
+    assert "sql_injection" in {finding.category for finding in findings}
+    assert risk.score >= 80.0
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected_category"),
+    [
+        ("%252E%252E%252Fetc%252Fpasswd", "path_traversal"),
+        ("%253B%2520whoami", "command_injection"),
+        ("http%253A%252F%252F127.0.0.1%252Fadmin", "ssrf"),
+    ],
+)
+def test_other_payload_rules_use_twice_normalized_values(
+    payload: str, expected_category: str
+) -> None:
+    """Traversal, command, and SSRF rules share the bounded normalized view."""
+    parameter = "url" if expected_category == "ssrf" else "q"
+    features = make_features(
+        path=f"/api/products/search?{parameter}={payload}",
+        query_params={parameter: payload},
+    )
+
+    findings = RuleEngine().evaluate(features)
+
+    assert expected_category in {finding.category for finding in findings}
+    for finding in findings:
+        assert payload not in str(finding.evidence)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    ["%", "%2", "%2G", "%ZZ", "%E0%A4%A", "%25%252%2G+ordinary"],
+)
+def test_malformed_encodings_fail_safely(payload: str) -> None:
+    """Incomplete/invalid escapes remain inert and never raise during detection."""
+    normalized = normalize_detection_value(payload)
+    features = make_features(
+        path=f"/api/products/search?q={payload}",
+        query_params={"q": payload},
+    )
+
+    findings = RuleEngine().evaluate(features)
+    risk = RiskScorer().score(features, findings, BehaviorSnapshot())
+
+    assert isinstance(normalized, str)
+    assert not ({"xss", "sql_injection", "path_traversal", "command_injection", "ssrf"} & {
+        finding.category for finding in findings
+    })
+    assert 0.0 <= risk.score <= 10.0
 
 
 def test_static_asset_request_risk_is_capped_at_three() -> None:

@@ -85,7 +85,8 @@ def feature_frame(rows: list[dict[str, object]]) -> pd.DataFrame:
 
 def from_live_request(features: NormalizedRequestFeatures) -> dict[str, object]:
     """Extract only bounded, non-sensitive values from a normalized live request."""
-    text = unquote(features.searchable_text).lower()
+    # Detection features already apply the bounded two-pass URL normalization.
+    text = features.searchable_text.lower()
     query_text = "&".join(f"{key}={value}" for key, value in features.safe_query_values.items())
     return validate_feature_mapping(
         {

@@ -9,7 +9,7 @@ from typing import Optional
 from urllib.parse import urlparse
 from uuid import UUID
 
-from .features import NormalizedRequestFeatures
+from .features import NormalizedRequestFeatures, normalize_detection_value
 
 
 SEVERITY_WEIGHTS = {"low": 25.0, "medium": 50.0, "high": 75.0, "critical": 95.0}
@@ -94,7 +94,7 @@ class DetectionRule:
             matched = self._ssrf_matches(features)
             if not matched:
                 return None
-            evidence["matched_user_values"] = matched[:3]
+            evidence["matched_value_count"] = len(matched)
         elif self.category == "excessive_request_rate":
             if features.is_static_asset or not self._is_dynamic_rate_candidate(features):
                 return None
@@ -204,18 +204,18 @@ class DetectionRule:
         values = list(self._user_controlled_values(features))
         matches: list[str] = []
         for value in values:
-            normalized = value.strip().lower()
+            normalized = normalize_detection_value(value).lower()
             if not normalized:
                 continue
             parsed = urlparse(normalized)
             if parsed.scheme in SSRF_UNSUPPORTED_SCHEMES:
-                matches.append(value)
+                matches.append(normalized)
                 continue
             has_url_shape = bool(parsed.scheme and (parsed.netloc or parsed.path))
             if not has_url_shape and not re.search(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", normalized):
                 continue
             if any(re.search(pattern, normalized, re.I) for pattern in SSRF_HOST_PATTERNS):
-                matches.append(value)
+                matches.append(normalized)
         return matches
 
     def _user_controlled_values(self, features: NormalizedRequestFeatures) -> list[str]:
