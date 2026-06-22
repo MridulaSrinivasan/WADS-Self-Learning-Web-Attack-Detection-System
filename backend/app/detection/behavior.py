@@ -90,20 +90,22 @@ class BehaviorTracker:
             payload_changes_key = f"{prefix}:payload_changes"
             sequence_key = f"{prefix}:sequence"
 
-            await self.redis.zadd(burst_key, {f"{features.request_id}:{now}": now})
             await self.redis.zremrangebyscore(burst_key, 0, now - self.window_seconds)
             await self.redis.expire(burst_key, self.window_seconds)
+            if not features.is_static_asset:
+                await self.redis.zadd(burst_key, {f"{features.request_id}:{now}": now})
             request_count = await self.redis.zcard(burst_key)
 
-            await self.redis.sadd(endpoints_key, features.normalized_path)
+            if not features.is_static_asset:
+                await self.redis.sadd(endpoints_key, features.normalized_path)
             await self.redis.expire(endpoints_key, self.window_seconds)
             endpoint_diversity = await self.redis.scard(endpoints_key)
 
             status_4xx_count = await self._increment_when(
-                status_key, 400 <= features.response_status < 500
+                status_key, not features.is_static_asset and 400 <= features.response_status < 500
             )
             auth_failure_count = await self._increment_when(
-                auth_key, features.response_status in (401, 403)
+                auth_key, not features.is_static_asset and features.response_status in (401, 403)
             )
 
             previous_ua = await self.redis.get(ua_key)
@@ -122,7 +124,8 @@ class BehaviorTracker:
             )
             await self.redis.set(payload_key, str(features.body_size), ex=self.window_seconds)
 
-            await self.redis.lpush(sequence_key, features.normalized_path)
+            if not features.is_static_asset:
+                await self.redis.lpush(sequence_key, features.normalized_path)
             await self.redis.ltrim(sequence_key, 0, 9)
             await self.redis.expire(sequence_key, self.window_seconds)
             recent = [self._decode(value) for value in await self.redis.lrange(sequence_key, 0, 9)]

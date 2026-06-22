@@ -5,22 +5,28 @@ import json
 import logging
 import time
 import zlib
+from dataclasses import replace
 from datetime import datetime
+from pathlib import Path
 from typing import Optional, Any, Callable, cast
 from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 from uuid import uuid4
 
 import httpx
-from sqlalchemy import distinct, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.correlation import AttackChainCorrelator, CorrelationInput
 from app.detection.behavior import BehaviorSnapshot, BehaviorTracker
-from app.detection.features import build_normalized_features
+from app.detection.features import STATIC_ASSET_EXTENSIONS, build_normalized_features
 from app.detection.service import DetectionService
 from app.models import Alert, EntityRisk, ResponseActionLog, SecurityEvent, SystemSetting
+from app.ml.feature_schema import from_live_request
+from app.ml.inference import ModelInferenceService
+from app.ml.registry import FileModelRegistry
 from app.response import DefensiveResponseService, ResponseContext, ResponseDecision, ResponseMode
+from app.risk.scoring import RiskScorer
 from app.websocket.manager import websocket_manager
 
 from ..core.config import Settings
@@ -69,6 +75,9 @@ class ProxyHandler:
         self.timeout = settings.proxy_timeout
         self.max_body_capture = settings.proxy_capture_max_size
         self.max_response_body_capture = settings.proxy_response_capture_max_size
+        self.ml_inference = ModelInferenceService(
+            FileModelRegistry(Path(settings.models_dir).resolve())
+        )
 
     def _safe_body_preview(self, redacted_body: Any, is_oversized: bool) -> Any:
         """Return a redacted body preview, never a complete captured body."""
@@ -547,22 +556,37 @@ class ProxyHandler:
         profile = await self.session.scalar(
             select(SessionProfile).where(SessionProfile.session_id_fingerprint == session_fp)
         )
-        request_count = profile.request_count if isinstance(profile, SessionProfile) else 1
         error_count = profile.error_count if isinstance(profile, SessionProfile) else 0
         previous_risk = profile.risk_score if isinstance(profile, SessionProfile) else 0.0
         session_age_seconds = 0.0
         if isinstance(profile, SessionProfile):
             session_age_seconds = max((profile.last_seen - profile.first_seen).total_seconds(), 0.0)
 
-        endpoint_count = len(
+        session_requests = list(
             (
                 await self.session.execute(
-                    select(distinct(HttpRequest.path)).where(HttpRequest.session_id == session_fp)
+                    select(HttpRequest).where(HttpRequest.session_id == session_fp)
                 )
-            )
-            .scalars()
-            .all()
+            ).scalars()
         )
+        session_paths = [item.path for item in session_requests]
+        dynamic_paths = [item for item in session_paths if not self._is_static_asset_path(item)]
+        request_count = len(dynamic_paths)
+        endpoint_count = len(set(dynamic_paths))
+        is_current_auth_failure = status_code in (401, 403) and any(
+            marker in urlparse(path).path.lower() for marker in ("/login", "/signin", "/auth")
+        )
+        prior_auth_failures = sum(
+            1
+            for item in session_requests
+            if item.id != request_id
+            and int((item.extra_metadata or {}).get("response_status") or 0) in (401, 403)
+            and any(
+                marker in urlparse(item.path).path.lower()
+                for marker in ("/login", "/signin", "/auth")
+            )
+        )
+        auth_failure_count = 1 + prior_auth_failures if is_current_auth_failure else 0
 
         base_features = build_normalized_features(
             request_id=request_id,
@@ -586,7 +610,7 @@ class ProxyHandler:
             endpoint_diversity=endpoint_count,
             session_age_seconds=session_age_seconds,
             previous_risk=previous_risk,
-            auth_failure_count=1 if status_code in (401, 403) else 0,
+            auth_failure_count=auth_failure_count,
             status_4xx_count=error_count,
         )
         behavior = await BehaviorTracker(None, self.settings.behavior_window_seconds).update(
@@ -595,7 +619,7 @@ class ProxyHandler:
         if not behavior.redis_available:
             behavior = BehaviorSnapshot(
                 request_rate=float(request_count),
-                auth_failure_count=1 if status_code in (401, 403) else 0,
+                auth_failure_count=auth_failure_count,
                 endpoint_diversity=endpoint_count,
                 status_4xx_count=error_count,
                 sensitive_sequence_count=(
@@ -635,7 +659,40 @@ class ProxyHandler:
             sensitive_sequence_count=behavior.sensitive_sequence_count,
         )
 
-        findings, risk = await DetectionService(self.session).analyze_and_persist(
+        ml_result = None
+        ml_features = from_live_request(features)
+        if self.settings.ml_enabled:
+            ml_result = self.ml_inference.predict_active(ml_features, self.settings.ml_model_name)
+            if not ml_result.used_fallback and ml_result.attack_probability is not None:
+                features = replace(features, ml_score=ml_result.attack_probability * 100.0)
+            elif ml_result.reason:
+                logger.warning("ML inference unavailable: %s", ml_result.reason)
+
+        request_metadata["ml_prediction"] = (
+            {
+                "available": not ml_result.used_fallback,
+                "model_version": ml_result.version,
+                "predicted_class": ml_result.predicted_label,
+                "attack_probability": ml_result.attack_probability,
+                "anomaly_score": ml_result.anomaly_score,
+                "inference_duration_ms": round(ml_result.inference_duration_ms, 3),
+                "error": ml_result.reason if ml_result.used_fallback else None,
+            }
+            if ml_result is not None
+            else {"available": False, "error": "ML disabled"}
+        )
+        request_metadata["ml_feature_snapshot"] = ml_features
+
+        scorer = RiskScorer(
+            rule_weight=self.settings.rule_weight,
+            behavior_weight=self.settings.behavior_weight,
+            ml_weight=self.settings.ml_weight,
+            normal_request_risk_cap=self.settings.normal_request_risk_cap,
+            ml_attack_threshold=self.settings.ml_attack_probability_threshold * 100.0,
+        )
+        findings, risk = await DetectionService(
+            self.session, risk_scorer=scorer
+        ).analyze_and_persist(
             features,
             behavior,
         )
@@ -661,7 +718,9 @@ class ProxyHandler:
             }
         )
 
-        if not findings and risk.score <= 0:
+        # A pre-forward benign score must not suppress the post-forward pass that sees
+        # the real status code. ML-only signals are observable but never block alone.
+        if not findings:
             return None
 
         alerts = list(
@@ -902,6 +961,13 @@ class ProxyHandler:
             except ValueError:
                 return default
         return value
+
+    def _is_static_asset_path(self, path: str) -> bool:
+        parsed_path = urlparse(path).path.lower()
+        if "." not in parsed_path:
+            return False
+        extension = parsed_path.rsplit(".", 1)[-1]
+        return extension in STATIC_ASSET_EXTENSIONS
 
     def _max_finding_severity(self, severities: list[str]) -> str:
         order = {"low": 1, "medium": 2, "high": 3, "critical": 4}

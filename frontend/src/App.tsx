@@ -1,6 +1,7 @@
 import { QueryClient, QueryClientProvider, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Activity,
+  AlertTriangle,
   Bell,
   Blocks,
   Brain,
@@ -45,6 +46,7 @@ import { Badge, Drawer, EmptyState, ErrorState, LoadingSkeleton, MethodBadge, Ri
 import { useDashboardData } from './hooks/useApi'
 import { useDashboardSocket } from './hooks/useWebSocket'
 import { api } from './services/api'
+import { requestRiskDisplay } from './riskDisplay.js'
 import type {
   Alert,
   AttackChain,
@@ -392,7 +394,7 @@ function LiveTraffic({ query, paused, setPaused, events }: { query: string; paus
     { key: 'size', header: 'Size', render: (row) => `${row.metadata?.body_size ?? 0}` },
     { key: 'session', header: 'Session', render: (row) => short(row.session_id) },
     { key: 'source', header: 'Source', render: (row) => short(row.source_ip_fingerprint) },
-    { key: 'risk', header: 'Request risk', render: (row) => <RiskBadge value={row.request_risk_score ?? row.risk_score} /> },
+    { key: 'risk', header: 'Request risk', render: (row) => <RequestRiskCell row={row} /> },
     { key: 'decision', header: 'Decision', render: (row) => <Badge tone={(row.decision ?? (row.is_blocked ? 'blocked' : 'allowed')) === 'blocked' ? 'bad' : 'good'}>{row.decision ?? (row.is_blocked ? 'blocked' : 'allowed')}</Badge> },
   ]
   return (
@@ -402,8 +404,45 @@ function LiveTraffic({ query, paused, setPaused, events }: { query: string; paus
       {requests.isLoading ? <LoadingSkeleton rows={8} /> : null}
       {requests.error ? <ErrorState error={requests.error} /> : null}
       {!requests.isLoading && !requests.error ? <DataTable rows={rows} columns={columns} onRowClick={setSelected} empty="No traffic records" /> : null}
-      {selected ? <DetailsDrawer title="Request details" data={selected} onClose={() => setSelected(null)} /> : null}
+      {selected ? <RequestDetailsDrawer data={selected} onClose={() => setSelected(null)} /> : null}
     </PageFrame>
+  )
+}
+
+function RequestRiskCell({ row }: { row: TrafficRequest }) {
+  const display = requestRiskDisplay(row)
+  if (display.kind === 'score') return <RiskBadge value={display.value} />
+  return <Badge tone="neutral">{display.label}</Badge>
+}
+
+function RequestDetailsDrawer({ data, onClose }: { data: TrafficRequest; onClose: () => void }) {
+  const metadata = data.metadata ?? {}
+  const ml = isRecord(metadata.ml_prediction) ? metadata.ml_prediction : null
+  return (
+    <Drawer title="Request details" onClose={onClose}>
+      <Section title="Request risk">
+        <DetailObject data={{
+          rule_detections: metadata.detection_categories ?? [],
+          behavior_detections: metadata.behavior_detections ?? [],
+          risk_components: metadata.risk_components ?? {},
+          final_request_risk: data.request_risk_score,
+          session_risk: data.session_risk_score,
+          entity_risk: data.entity_risk_score,
+        }} />
+      </Section>
+      <Section title="ML inference">
+        {ml?.available === true ? (
+          <DetailObject data={{
+            predicted_class: ml.predicted_class,
+            attack_probability: ml.attack_probability,
+            anomaly_score: ml.anomaly_score,
+            model_version: ml.model_version,
+            inference_duration_ms: ml.inference_duration_ms,
+          }} />
+        ) : <div className="text-sm text-zinc-400">ML unavailable</div>}
+      </Section>
+      <Section title="Safe request telemetry"><DetailObject data={data} /></Section>
+    </Drawer>
   )
 }
 
@@ -529,6 +568,7 @@ function ModelsPage({ query }: { query: string }) {
   const models = useQuery({ queryKey: ['models'], queryFn: () => api.models({ limit: 100 }) })
   const metrics = useQuery({ queryKey: ['model-metrics', selected?.id], queryFn: () => api.modelMetrics(selected?.id || ''), enabled: Boolean(selected) })
   const runs = useQuery({ queryKey: ['training-runs'], queryFn: () => api.trainingRuns({ limit: 100 }) })
+  const predictions = useQuery({ queryKey: ['model-predictions'], queryFn: () => api.requests({ limit: 500, sort: '-timestamp' }) })
   const refreshModels = () => void client.invalidateQueries({ queryKey: ['models'] })
   const activate = useMutation({
     mutationFn: (id: string) => api.activateModel(id),
@@ -547,6 +587,15 @@ function ModelsPage({ query }: { query: string }) {
     onError: (error) => setMessage(error instanceof Error ? error.message : 'Rollback failed'),
   })
   const rows = filterRows(models.data?.items ?? [], query, ['model_name', 'version', 'model_type', 'status'])
+  const active = (models.data?.items ?? []).find((model) => model.is_active)
+  const activePredictions = (predictions.data?.items ?? []).filter((request) => {
+    const prediction = isRecord(request.metadata?.ml_prediction) ? request.metadata?.ml_prediction : null
+    return prediction?.model_version === active?.version
+  })
+  const inferenceFailures = (predictions.data?.items ?? []).filter((request) => {
+    const prediction = isRecord(request.metadata?.ml_prediction) ? request.metadata?.ml_prediction : null
+    return prediction?.available === false
+  }).length
   const columns: Column<ModelArtifact>[] = [
     { key: 'name', header: 'Model', render: (row) => row.model_name },
     { key: 'version', header: 'Version', render: (row) => row.version },
@@ -558,6 +607,14 @@ function ModelsPage({ query }: { query: string }) {
   return (
     <PageFrame title="Models">
       {message ? <div className="mb-3 border border-cyan-800 bg-cyan-950/40 px-3 py-2 text-sm text-cyan-200">{message}</div> : null}
+      {active ? (
+        <div className="mb-4 grid gap-3 md:grid-cols-4">
+          <Metric label="Active model" value={active.model_name} icon={Brain} tone="good" />
+          <Metric label="Version" value={active.version} icon={GitBranch} tone="info" />
+          <Metric label="Predictions" value={activePredictions.length} icon={Activity} />
+          <Metric label="Inference failures" value={inferenceFailures} icon={AlertTriangle} tone={inferenceFailures ? 'warn' : 'good'} />
+        </div>
+      ) : <div className="mb-4 border border-amber-900 bg-amber-950/30 px-3 py-2 text-sm text-amber-200">ML unavailable</div>}
       <DataTable rows={rows} columns={columns} onRowClick={setSelected} empty="No model registry rows" />
       <Section title="Training history">
         <TrainingRunTable rows={runs.data?.items ?? []} />
@@ -582,6 +639,10 @@ function ModelsPage({ query }: { query: string }) {
       ) : null}
     </PageFrame>
   )
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
 function ActionsPage({ query }: { query: string }) {
@@ -938,18 +999,6 @@ function ChainDetail({ chain }: { chain: AttackChain }) {
         </div>
       </Section>
     </div>
-  )
-}
-
-function DetailsDrawer({ title, data, onClose }: { title: string; data: unknown; onClose: () => void }) {
-  return (
-    <Drawer title={title} onClose={onClose}>
-      <DetailObject data={data} />
-      <div className="mt-4 grid gap-3 md:grid-cols-2">
-        <EmptyState title="Linked alerts" detail="Available when backend returns relationship aggregates." />
-        <EmptyState title="Linked chains" detail="Open Attack Chains for correlated activity." />
-      </div>
-    </Drawer>
   )
 }
 

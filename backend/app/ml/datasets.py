@@ -3,15 +3,15 @@
 from __future__ import annotations
 
 import hashlib
-import math
 import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
-from urllib.parse import parse_qs, urlparse
 
 import numpy as np
 import pandas as pd
+
+from .feature_schema import FEATURE_NAMES, feature_frame, from_http_dataset_row
 
 
 SUPPORTED_EXTENSIONS = {".csv", ".txt", ".log"}
@@ -40,6 +40,7 @@ class ParsedDataset:
     labels: pd.Series
     class_mapping: dict[str, int]
     dataset_fingerprint: str
+    group_ids: pd.Series
 
 
 def discover_dataset_files(raw_dir: Path, dataset_name: str) -> list[DatasetFile]:
@@ -62,6 +63,33 @@ def discover_dataset_files(raw_dir: Path, dataset_name: str) -> list[DatasetFile
     return sorted(files, key=lambda item: str(item.path))
 
 
+def validate_dataset_files(files: list[DatasetFile], dataset_name: str) -> dict[str, object]:
+    """Validate every source independently and report actionable file-level errors."""
+    if not files:
+        raise FileNotFoundError(f"No {dataset_name} CSV files found")
+    errors: list[str] = []
+    row_count = 0
+    for item in files:
+        try:
+            sample = pd.read_csv(item.path, nrows=100, low_memory=False)
+        except Exception as exc:
+            errors.append(f"{item.path}: malformed CSV ({exc})")
+            continue
+        columns = {str(column).strip().lower() for column in sample.columns}
+        labels = columns.intersection({"label", "classification", "class"})
+        if not labels:
+            errors.append(f"{item.path}: missing required label column")
+        if dataset_name == "csic2010" and not {"url", "method"}.issubset(columns):
+            missing = sorted({"url", "method"} - columns)
+            errors.append(f"{item.path}: missing required columns {missing}")
+        if dataset_name == "cicids2017" and len(columns - labels) < 2:
+            errors.append(f"{item.path}: missing usable flow feature columns")
+        row_count += len(sample)
+    if errors:
+        raise ValueError("Dataset validation failed:\n" + "\n".join(errors))
+    return {"dataset": dataset_name, "files": len(files), "sampled_rows": row_count}
+
+
 def fingerprint_file(path: Path, chunk_size: int = 1024 * 1024) -> str:
     """Create a SHA256 fingerprint for a dataset file."""
     digest = hashlib.sha256()
@@ -75,7 +103,8 @@ def combined_fingerprint(files: tuple[DatasetFile, ...]) -> str:
     """Create a stable fingerprint for a set of files."""
     digest = hashlib.sha256()
     for item in files:
-        digest.update(str(item.path).encode("utf-8"))
+        digest.update(item.dataset_name.encode("utf-8"))
+        digest.update(item.path.name.encode("utf-8"))
         digest.update(item.fingerprint.encode("utf-8"))
     return digest.hexdigest()
 
@@ -84,21 +113,32 @@ def parse_csic2010(files: list[DatasetFile], max_rows: Optional[int] = None) -> 
     """Parse CSIC 2010 HTTP classification CSV files."""
     if not files:
         raise FileNotFoundError("No CSIC 2010 dataset files found")
+    validate_dataset_files(files, "csic2010")
     raw = _read_dataset_csvs(
         files,
         max_rows=max_rows,
         label_candidates=("classification", "label", "class"),
     )
     raw.columns = [str(column).strip() for column in raw.columns]
+    raw = raw.drop_duplicates(
+        subset=[column for column in raw.columns if column != "__source_file__"]
+    ).reset_index(drop=True)
     label_column = _find_column(raw, ("classification", "label", "class"))
     if label_column is None:
         raise ValueError("CSIC 2010 label column not found")
 
-    labels_text = raw[label_column].map(_normalize_binary_label)
-    class_mapping = {"normal": 0, "attack": 1}
+    labels_text = raw.apply(lambda row: _normalize_csic_label(row[label_column], row), axis=1)
+    classes = [name for name in CANONICAL_LABELS if name in set(labels_text)]
+    class_mapping = {label: index for index, label in enumerate(classes)}
     labels = labels_text.map(class_mapping).astype(int)
-    features = _build_http_features(raw.drop(columns=[label_column], errors="ignore"))
-    features, labels = clean_feature_frame(features, labels)
+    groups = raw.pop("__source_file__").astype(str)
+    features = feature_frame(
+        [
+            from_http_dataset_row(row)
+            for _, row in raw.drop(columns=[label_column], errors="ignore").iterrows()
+        ]
+    )
+    features, labels, groups = clean_feature_frame(features, labels, groups)
     source_files = tuple(files)
     return ParsedDataset(
         dataset_name="csic2010",
@@ -107,6 +147,7 @@ def parse_csic2010(files: list[DatasetFile], max_rows: Optional[int] = None) -> 
         labels=labels,
         class_mapping=class_mapping,
         dataset_fingerprint=combined_fingerprint(source_files),
+        group_ids=groups,
     )
 
 
@@ -114,25 +155,27 @@ def parse_cicids2017(files: list[DatasetFile], max_rows: Optional[int] = None) -
     """Parse CICIDS2017 network-flow classification CSV files."""
     if not files:
         raise FileNotFoundError("No CICIDS2017 dataset files found")
+    validate_dataset_files(files, "cicids2017")
     raw = _read_dataset_csvs(
         files,
         max_rows=max_rows,
         label_candidates=("label", "classification", "class"),
     )
     raw.columns = [str(column).strip() for column in raw.columns]
+    raw = raw.drop_duplicates(
+        subset=[column for column in raw.columns if column != "__source_file__"]
+    ).reset_index(drop=True)
     label_column = _find_column(raw, ("label", "classification", "class"))
     if label_column is None:
         raise ValueError("CICIDS2017 label column not found")
 
-    label_text = raw[label_column].astype(str).str.strip()
-    label_text = label_text.where(label_text.str.upper() != "BENIGN", "BENIGN")
-    classes = sorted(label_text.unique().tolist())
+    label_text = raw[label_column].map(_normalize_attack_label)
+    classes = [name for name in CANONICAL_LABELS if name in set(label_text)]
     class_mapping = {label: index for index, label in enumerate(classes)}
     labels = label_text.map(class_mapping).astype(int)
-    numeric = raw.drop(columns=[label_column], errors="ignore").apply(
-        pd.to_numeric, errors="coerce"
-    )
-    features, labels = clean_feature_frame(numeric, labels)
+    groups = raw.pop("__source_file__").astype(str)
+    features = _build_cicids_features(raw.drop(columns=[label_column], errors="ignore"))
+    features, labels, groups = clean_feature_frame(features, labels, groups)
     source_files = tuple(files)
     return ParsedDataset(
         dataset_name="cicids2017",
@@ -141,12 +184,13 @@ def parse_cicids2017(files: list[DatasetFile], max_rows: Optional[int] = None) -
         labels=labels,
         class_mapping=class_mapping,
         dataset_fingerprint=combined_fingerprint(source_files),
+        group_ids=groups,
     )
 
 
 def clean_feature_frame(
-    features: pd.DataFrame, labels: pd.Series
-) -> tuple[pd.DataFrame, pd.Series]:
+    features: pd.DataFrame, labels: pd.Series, groups: Optional[pd.Series] = None
+) -> tuple[pd.DataFrame, pd.Series, pd.Series]:
     """Handle invalid, NaN, infinite, and duplicate rows."""
     frame = features.copy()
     frame = frame.replace([np.inf, -np.inf], np.nan)
@@ -155,10 +199,13 @@ def clean_feature_frame(
     frame = frame.loc[:, ~frame.columns.duplicated()]
     combined = frame.copy()
     combined["__label__"] = labels.to_numpy()
-    combined = combined.drop_duplicates()
+    combined["__group__"] = (
+        groups.to_numpy() if groups is not None else np.arange(len(combined)).astype(str)
+    )
     clean_labels = combined.pop("__label__").astype(int).reset_index(drop=True)
+    clean_groups = combined.pop("__group__").astype(str).reset_index(drop=True)
     clean_features = combined.reset_index(drop=True)
-    return clean_features, clean_labels
+    return clean_features, clean_labels, clean_groups
 
 
 def _read_dataset_csvs(
@@ -169,11 +216,17 @@ def _read_dataset_csvs(
 ) -> pd.DataFrame:
     """Read full CSVs or a class-aware bounded sample for validation runs."""
     if max_rows is None:
-        return pd.concat((pd.read_csv(item.path) for item in files), ignore_index=True)
+        frames = []
+        for item in files:
+            frame = pd.read_csv(item.path, low_memory=False)
+            frame["__source_file__"] = str(item.path)
+            frames.append(frame)
+        return pd.concat(frames, ignore_index=True)
 
     frames = []
     for item in files:
         for chunk in pd.read_csv(item.path, chunksize=max(max_rows, 10000)):
+            chunk["__source_file__"] = str(item.path)
             frames.append(chunk)
             combined = pd.concat(frames, ignore_index=True)
             label_column = _find_column(combined, label_candidates)
@@ -202,68 +255,47 @@ def _stratified_sample(frame: pd.DataFrame, label_column: str, max_rows: int) ->
     return sampled.reset_index(drop=True)
 
 
-def _build_http_features(raw: pd.DataFrame) -> pd.DataFrame:
-    """Extract safe numeric/categorical HTTP features from CSIC rows."""
-    columns = {column.lower(): column for column in raw.columns}
-    url_col = columns.get("url")
-    content_col = columns.get("content")
-    method_col = columns.get("method")
-    user_agent_col = columns.get("user-agent")
-    content_type_col = columns.get("content-type")
-    length_col = columns.get("lenght") or columns.get("length")
+def _build_cicids_features(raw: pd.DataFrame) -> pd.DataFrame:
+    """Map flow telemetry into the behavioral subset of the shared safe schema."""
+    normalized = raw.copy()
+    normalized.columns = [str(column).strip().lower() for column in normalized.columns]
 
-    urls = raw[url_col].fillna("").astype(str) if url_col else pd.Series([""] * len(raw))
-    contents = (
-        raw[content_col].fillna("").astype(str) if content_col else pd.Series([""] * len(raw))
-    )
-    methods = raw[method_col].fillna("UNKNOWN").astype(str).str.upper() if method_col else "UNKNOWN"
-    user_agents = (
-        raw[user_agent_col].fillna("").astype(str) if user_agent_col else pd.Series([""] * len(raw))
-    )
-    content_types = (
-        raw[content_type_col].fillna("").astype(str)
-        if content_type_col
-        else pd.Series([""] * len(raw))
-    )
-    declared_length = (
-        pd.to_numeric(raw[length_col], errors="coerce").fillna(0)
-        if length_col
-        else pd.Series([0] * len(raw))
-    )
+    def numeric(*names: str) -> pd.Series:
+        for name in names:
+            if name in normalized:
+                return (
+                    pd.to_numeric(normalized[name], errors="coerce")
+                    .replace([np.inf, -np.inf], np.nan)
+                    .fillna(0)
+                )
+        return pd.Series([0.0] * len(normalized), index=normalized.index)
 
-    parsed = urls.map(urlparse)
-    paths = parsed.map(lambda value: value.path.lower())
-    queries = parsed.map(lambda value: value.query)
-    all_text = urls + " " + contents
-    method_dummies = pd.get_dummies(methods, prefix="method", dtype=float)
-    content_type_dummies = pd.get_dummies(
-        content_types.str.lower(), prefix="content_type", dtype=float
+    duration_us = numeric("flow duration")
+    packets = numeric("total fwd packets", "total forward packets") + numeric(
+        "total backward packets", "total bwd packets"
     )
-
-    numeric = pd.DataFrame(
-        {
-            "url_length": urls.str.len(),
-            "path_length": paths.str.len(),
-            "query_length": queries.str.len(),
-            "query_param_count": queries.map(
-                lambda value: len(parse_qs(value, keep_blank_values=True))
-            ),
-            "body_length": contents.str.len(),
-            "declared_length": declared_length,
-            "user_agent_length": user_agents.str.len(),
-            "encoded_count": all_text.str.count(r"%[0-9a-fA-F]{2}"),
-            "special_count": all_text.map(
-                lambda value: len(re.findall(r"[^A-Za-z0-9\s/._=&%-]", value))
-            ),
-            "digit_count": all_text.str.count(r"\d"),
-            "quote_count": all_text.str.count(r"['\"]"),
-            "semicolon_count": all_text.str.count(";"),
-            "slash_count": all_text.str.count("/"),
-            "dotdot_count": all_text.str.count(r"\.\."),
-            "entropy": all_text.map(_entropy),
-        }
-    )
-    return pd.concat([numeric, method_dummies, content_type_dummies], axis=1)
+    flow_rate = numeric("flow packets/s")
+    failed = numeric("rst flag count") + numeric("fin flag count")
+    rows = []
+    for index in normalized.index:
+        row: dict[str, object] = {name: 0.0 for name in FEATURE_NAMES}
+        row.update(
+            {
+                "method": "FLOW",
+                "content_type": "network/flow",
+                "body_length": float(
+                    numeric("total length of fwd packets", "total length of forward packets").loc[
+                        index
+                    ]
+                ),
+                "response_duration_ms": float(duration_us.loc[index]) / 1000.0,
+                "failed_login_count": float(failed.loc[index]),
+                "request_rate": float(flow_rate.loc[index] or packets.loc[index]),
+                "session_age_seconds": float(duration_us.loc[index]) / 1_000_000.0,
+            }
+        )
+        rows.append(row)
+    return feature_frame(rows)
 
 
 def _find_column(frame: pd.DataFrame, names: tuple[str, ...]) -> Optional[str]:
@@ -274,16 +306,49 @@ def _find_column(frame: pd.DataFrame, names: tuple[str, ...]) -> Optional[str]:
     return None
 
 
-def _normalize_binary_label(value: object) -> str:
-    text = str(value).strip().lower()
+CANONICAL_LABELS = (
+    "normal",
+    "sql_injection",
+    "xss",
+    "brute_force",
+    "scanning",
+    "dos",
+    "bot",
+    "infiltration",
+    "other_attack",
+)
+
+
+def _normalize_attack_label(value: object) -> str:
+    text = str(value).strip().lower().replace("–", "-")
     if text in {"0", "normal", "benign", "false"}:
         return "normal"
-    return "attack"
+    if "sql" in text:
+        return "sql_injection"
+    if "xss" in text or "cross site" in text:
+        return "xss"
+    if any(token in text for token in ("brute", "patator", "heartbleed")):
+        return "brute_force"
+    if any(token in text for token in ("scan", "portscan", "recon")):
+        return "scanning"
+    if any(token in text for token in ("dos", "ddos", "hulk", "slowloris", "goldeneye")):
+        return "dos"
+    if "bot" in text:
+        return "bot"
+    if "infiltration" in text:
+        return "infiltration"
+    return "other_attack"
 
 
-def _entropy(value: str) -> float:
-    if not value:
-        return 0.0
-    counts = {char: value.count(char) for char in set(value)}
-    length = len(value)
-    return float(-sum((count / length) * math.log2(count / length) for count in counts.values()))
+def _normalize_csic_label(value: object, row: pd.Series) -> str:
+    base = _normalize_attack_label(value)
+    if base == "normal":
+        return base
+    lowered = {str(key).strip().lower(): item for key, item in row.items()}
+    text = str(lowered.get("url") or "") + " " + str(lowered.get("content") or "")
+    decoded = text.lower()
+    if re.search(r"union(?:\s|\+|%20)+select|or(?:\s|\+|%20)+1=1|sleep(?:\s|%20)*\(", decoded):
+        return "sql_injection"
+    if re.search(r"<\s*script|%3c\s*script|javascript(?:\s|%20)*:|onerror(?:\s|%20)*=", decoded):
+        return "xss"
+    return "other_attack"

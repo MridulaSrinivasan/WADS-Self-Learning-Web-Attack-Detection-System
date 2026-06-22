@@ -103,6 +103,53 @@ async def test_dashboard_and_traffic_filtering(api_client, api_session):
 
 
 @pytest.mark.asyncio
+async def test_traffic_request_risk_does_not_fall_back_to_legacy_score(
+    api_client,
+    api_session,
+):
+    """Traffic API keeps request risk distinct from legacy/session risk."""
+    current = HttpRequest(
+        session_id="session-current",
+        method="GET",
+        path="/api/products/search?q=coffee",
+        url="http://target/api/products/search?q=coffee",
+        source_ip_fingerprint="source-current",
+        user_agent_fingerprint="ua-current",
+        risk_score=64.0,
+        is_blocked=False,
+        extra_metadata={
+            "record_origin": "live",
+            "request_risk_score": 3.0,
+            "session_risk_score": 64.0,
+            "entity_risk_score": 22.0,
+        },
+    )
+    legacy = HttpRequest(
+        session_id="session-legacy",
+        method="GET",
+        path="/assets/product-reader.svg",
+        url="http://target/assets/product-reader.svg",
+        source_ip_fingerprint="source-legacy",
+        user_agent_fingerprint="ua-legacy",
+        risk_score=64.0,
+        is_blocked=False,
+        extra_metadata={"record_origin": "live"},
+    )
+    api_session.add_all([current, legacy])
+    await api_session.commit()
+
+    response = api_client.get("/api/v1/traffic/requests?limit=10&origin=live&sort=path")
+
+    assert response.status_code == 200
+    rows = {row["path"]: row for row in response.json()["items"]}
+    assert rows["/api/products/search?q=coffee"]["request_risk_score"] == 3.0
+    assert rows["/api/products/search?q=coffee"]["session_risk_score"] == 64.0
+    assert rows["/api/products/search?q=coffee"]["legacy_risk_score"] == 64.0
+    assert rows["/assets/product-reader.svg"]["request_risk_score"] is None
+    assert rows["/assets/product-reader.svg"]["legacy_risk_score"] == 64.0
+
+
+@pytest.mark.asyncio
 async def test_alert_mutation_requires_auth_and_audits(api_client, api_session):
     """Alert writes are protected and audited."""
     request = HttpRequest(

@@ -304,6 +304,30 @@ cd ../backend
 7. Approved models are promoted in a controlled flow.
 8. Performance is monitored continuously.
 
+## ML Dataset and Model Commands
+
+Place CSIC 2010 CSVs under `datasets/raw/csic2010/` and CICIDS2017 CSVs under `datasets/raw/cicids2017/`. Flat `datasets/raw/csic2010.csv` and `datasets/raw/cicids2017.csv` files remain supported.
+
+Run these from `backend/`:
+
+```bash
+# Dataset validation and preprocessing/training smoke run
+python -m app.ml.cli --raw-dir ../datasets/raw --models-dir ../models validate
+python -m app.ml.cli --raw-dir ../datasets/raw --models-dir ../models preprocess --max-rows 5000
+python -m app.ml.cli --raw-dir ../datasets/raw --models-dir ../models train --max-rows 3000
+
+# Evaluation and explicit registration
+python -m app.ml.cli --models-dir ../models evaluate ../models/candidates/<model>/<version>/metadata.json
+python -m app.ml.cli --models-dir ../models register ../models/candidates/<model>/<version>/metadata.json
+
+# Quality-gated activation, rollback, and inference smoke test
+python -m app.ml.cli --models-dir ../models activate <model_name> <version>
+python -m app.ml.cli --models-dir ../models rollback <model_name>
+python -m app.ml.cli --models-dir ../models smoke-inference <model_name>
+```
+
+Preprocessing is fitted inside each training pipeline after the split and is saved with the estimator. `--promote-best` activates a candidate only when its macro F1 and false-positive rate pass configured gates.
+
 ## Demo Mode
 
 Generate synthetic traffic for testing:
@@ -374,3 +398,37 @@ Educational use only. Modify as needed for academic purposes.
 ## Current Status
 
 See [PROJECT_STATUS.md](PROJECT_STATUS.md) for the latest validation results.
+
+## Validated Docker Demo
+
+The final live validation uses the bundled demo shop as the protected upstream:
+
+```bash
+docker compose up -d --build
+docker compose exec backend alembic upgrade head
+docker compose ps -a
+```
+
+Open the SOC dashboard at `http://localhost:5173` and send protected traffic through
+`http://localhost:8000/api/proxy/`. The backend mounts the real model registry at `/models`;
+verify the active HTTP artifact with:
+
+```bash
+docker compose exec backend python -m app.ml.cli \
+  --models-dir /models smoke-inference http_request_xgboost
+```
+
+For the blocking demo, set `response_mode=strict`, `block_enabled=true`, and
+`block_threshold=60` on the Settings page. Encoded XSS and SQL injection requests return a
+safe `403` response before reaching demo-shop. Health, readiness, metrics, and explicitly
+allow-listed entities remain exempt; private/local client addresses are not broadly exempt.
+
+Administrative dashboard controls require a configured `ADMIN_USERNAME` and
+`ADMIN_PASSWORD_HASH`. Generate deployment-specific credentials and secrets rather than
+committing them. The validated model remains version `20260620141033`; its macro F1 is
+`0.798`, attack recall is `0.567`, and false-positive rate is `0.0185`.
+
+Current limitations: no anomaly artifact is active, so live `anomaly_score` is honestly
+`null`; the frontend build has a non-failing chunk-size warning; and repository-wide legacy
+Black drift is intentionally left for a separate formatting-only branch. Python files changed
+in the final operational pass are Black-clean.

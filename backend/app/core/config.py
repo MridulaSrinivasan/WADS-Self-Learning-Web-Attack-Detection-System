@@ -2,6 +2,7 @@
 
 from typing import Optional
 from functools import lru_cache
+from pathlib import Path
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -10,7 +11,9 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
     """Application settings from environment variables."""
 
-    model_config = SettingsConfigDict(env_file=".env", case_sensitive=False)
+    model_config = SettingsConfigDict(
+        env_file=".env", case_sensitive=False, protected_namespaces=("settings_",)
+    )
 
     # App metadata
     app_name: str = Field(default="Web Attack Detection System")
@@ -80,6 +83,24 @@ class Settings(BaseSettings):
     # ML
     ml_model_check_interval: int = Field(default=300)
     ml_fallback_to_rules: bool = Field(default=True)
+    ml_enabled: bool = Field(default=True)
+    active_model_version: Optional[str] = Field(default=None)
+    ml_model_name: str = Field(default="http_request_random_forest")
+    models_dir: str = Field(
+        default_factory=lambda: str(Path(__file__).resolve().parents[3] / "models")
+    )
+    ml_attack_probability_threshold: float = Field(default=0.75)
+    anomaly_threshold: float = Field(default=0.65)
+    ml_weight: float = Field(default=0.25)
+    rule_weight: float = Field(default=0.55)
+    behavior_weight: float = Field(default=0.20)
+    normal_request_risk_cap: float = Field(default=5.0)
+    minimum_model_macro_f1: float = Field(default=0.70)
+    maximum_model_false_positive_rate: float = Field(default=0.10)
+    model_fail_open: bool = Field(default=True)
+    auto_retrain_enabled: bool = Field(default=False)
+    retrain_min_feedback_samples: int = Field(default=100)
+    trusted_internal_hosts: str = Field(default="demo-shop,juice-shop")
 
     @property
     def database_async_url(self) -> str:

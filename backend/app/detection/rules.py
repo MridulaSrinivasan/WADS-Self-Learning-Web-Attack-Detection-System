@@ -6,12 +6,42 @@ import re
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Optional
+from urllib.parse import urlparse
 from uuid import UUID
 
 from .features import NormalizedRequestFeatures
 
 
 SEVERITY_WEIGHTS = {"low": 25.0, "medium": 50.0, "high": 75.0, "critical": 95.0}
+URL_PARAMETER_NAMES = {
+    "url",
+    "uri",
+    "u",
+    "target",
+    "next",
+    "redirect",
+    "redirect_uri",
+    "return",
+    "return_url",
+    "callback",
+    "endpoint",
+    "resource",
+    "site",
+}
+SSRF_HOST_PATTERNS = (
+    r"localhost",
+    r"127(?:\.\d{1,3}){3}",
+    r"0\.0\.0\.0",
+    r"::1",
+    r"169\.254\.169\.254",
+    r"169\.254\.\d{1,3}\.\d{1,3}",
+    r"10(?:\.\d{1,3}){3}",
+    r"172\.(?:1[6-9]|2\d|3[0-1])(?:\.\d{1,3}){2}",
+    r"192\.168(?:\.\d{1,3}){2}",
+    r"metadata\.google\.internal",
+    r"demo-shop",
+)
+SSRF_UNSUPPORTED_SCHEMES = ("file", "gopher", "dict", "ftp", "sftp", "ldap", "jar")
 
 
 @dataclass(frozen=True)
@@ -60,7 +90,16 @@ class DetectionRule:
         evidence: dict[str, object] = {}
         text = features.searchable_text.lower()
 
-        if self.patterns:
+        if self.category == "ssrf":
+            matched = self._ssrf_matches(features)
+            if not matched:
+                return None
+            evidence["matched_user_values"] = matched[:3]
+        elif self.category == "excessive_request_rate":
+            if features.is_static_asset or not self._is_dynamic_rate_candidate(features):
+                return None
+
+        if self.patterns and self.category != "ssrf":
             matched = [pattern for pattern in self.patterns if re.search(pattern, text, re.I)]
             if not matched:
                 return None
@@ -137,6 +176,43 @@ class DetectionRule:
             owasp=self.owasp,
             mitre=self.mitre,
         )
+
+    def _is_dynamic_rate_candidate(self, features: NormalizedRequestFeatures) -> bool:
+        return (
+            features.normalized_path.startswith("/api/")
+            or features.normalized_path in {"/login", "/signin", "/auth", "/admin"}
+            or features.method not in {"GET", "HEAD", "OPTIONS"}
+        )
+
+    def _ssrf_matches(self, features: NormalizedRequestFeatures) -> list[str]:
+        values = list(self._user_controlled_values(features))
+        matches: list[str] = []
+        for value in values:
+            normalized = value.strip().lower()
+            if not normalized:
+                continue
+            parsed = urlparse(normalized)
+            if parsed.scheme in SSRF_UNSUPPORTED_SCHEMES:
+                matches.append(value)
+                continue
+            has_url_shape = bool(parsed.scheme and (parsed.netloc or parsed.path))
+            if not has_url_shape and not re.search(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", normalized):
+                continue
+            if any(re.search(pattern, normalized, re.I) for pattern in SSRF_HOST_PATTERNS):
+                matches.append(value)
+        return matches
+
+    def _user_controlled_values(self, features: NormalizedRequestFeatures) -> list[str]:
+        values: list[str] = []
+        for key, value in features.safe_query_values.items():
+            if key.lower() in URL_PARAMETER_NAMES or value:
+                if isinstance(value, list):
+                    values.extend(str(item) for item in value)
+                else:
+                    values.append(str(value))
+        if features.safe_body:
+            values.append(features.safe_body)
+        return values
 
 
 def default_rules() -> list[DetectionRule]:

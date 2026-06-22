@@ -14,7 +14,6 @@ from app.models import AuditLog, BlockedEntity, EntityRisk, ResponseActionLog, R
 
 
 PROTECTED_PATH_PREFIXES = ("/api/v1/health", "/health", "/ready", "/readiness", "/live", "/metrics")
-INTERNAL_SOURCE_MARKERS = ("127.", "10.", "172.16.", "172.17.", "172.18.", "192.168.", "localhost")
 
 
 class ResponseMode(str, Enum):
@@ -260,13 +259,14 @@ class DefensiveResponseService:
         )
 
     def _must_not_block(self, context: ResponseContext, entity_fp: str) -> bool:
+        """Protect system endpoints and explicitly allow-listed entities."""
+
         path = context.path.lower()
-        source_hint = context.source_hint or ""
+
         return (
             any(path.startswith(prefix) for prefix in PROTECTED_PATH_PREFIXES)
             or entity_fp in self.allow_list
             or context.session_fingerprint in self.allow_list
-            or any(source_hint.startswith(marker) for marker in INTERNAL_SOURCE_MARKERS)
         )
 
     def _log_response(self, decision: ResponseDecision) -> None:

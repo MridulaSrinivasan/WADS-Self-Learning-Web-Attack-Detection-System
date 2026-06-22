@@ -606,6 +606,39 @@ class TestProxyHandler:
         assert "secret-marker" not in persisted_text
 
     @pytest.mark.asyncio
+    async def test_first_failed_login_ignores_prior_success_and_stays_low(
+        self, settings, db_session
+    ):
+        """Only prior failed responses contribute to the failed-login counter."""
+        handler = ProxyHandler(settings, db_session)
+        headers = {"User-Agent": "Test", "Cookie": "session=login-session"}
+
+        with patch.object(handler, "_forward_request") as mock_forward:
+            mock_forward.side_effect = [
+                (200, b'{"ok":true}', {"Content-Type": "application/json"}),
+                (401, b'{"error":"invalid"}', {"Content-Type": "application/json"}),
+            ]
+            await handler.proxy_request(
+                "POST",
+                "/api/login",
+                headers,
+                b'{"email":"a","password":"ok"}',
+                "203.0.113.30",
+                "Test",
+            )
+            _, _, _, metadata = await handler.proxy_request(
+                "POST",
+                "/api/login",
+                headers,
+                b'{"email":"a","password":"bad"}',
+                "203.0.113.30",
+                "Test",
+            )
+
+        assert 5.0 <= metadata["request_risk_score"] <= 15.0
+        assert metadata["risk_components"]["repeated_failures"] == 5.0
+
+    @pytest.mark.asyncio
     async def test_proxy_blocks_before_forward_in_temporary_block_mode(self, settings, db_session):
         """Risk above threshold in temporary_block mode returns 403 without forwarding."""
         db_session.add_all(

@@ -1,6 +1,8 @@
 """Main FastAPI application."""
 
 from contextlib import asynccontextmanager
+import logging
+from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -8,6 +10,10 @@ from fastapi.middleware.cors import CORSMiddleware
 from .api.routes import health, proxy, v1
 from .core.config import get_settings
 from .db import init_db, close_db
+from .db.database import get_session
+from .ml.db_sync import sync_model_registry
+
+logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
@@ -16,6 +22,13 @@ async def lifespan(app: FastAPI):
     # Startup
     print("🚀 Starting Web Attack Detection System...")
     await init_db()
+    settings = get_settings()
+    try:
+        async for session in get_session():
+            await sync_model_registry(session, Path(settings.models_dir))
+            break
+    except Exception as exc:
+        logger.warning("Model dashboard registry sync unavailable: %s", exc)
     print("✅ Database connected")
     yield
     # Shutdown

@@ -12,6 +12,19 @@ from uuid import UUID
 
 ENCODED_PATTERN = re.compile(r"%[0-9a-fA-F]{2}|\\x[0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4}")
 SPECIAL_PATTERN = re.compile(r"[^A-Za-z0-9\s/._=-]")
+STATIC_ASSET_EXTENSIONS = {
+    "js",
+    "css",
+    "svg",
+    "png",
+    "jpg",
+    "jpeg",
+    "gif",
+    "ico",
+    "woff",
+    "woff2",
+    "map",
+}
 
 
 @dataclass(frozen=True)
@@ -47,6 +60,7 @@ class NormalizedRequestFeatures:
     safe_headers: dict[str, str] = field(default_factory=dict)
     safe_body: Optional[str] = None
     file_extension: Optional[str] = None
+    is_static_asset: bool = False
     ml_score: Optional[float] = None
 
     @property
@@ -118,6 +132,7 @@ def build_normalized_features(
     parameter_names = tuple(sorted(query_params.keys()))
     safe_text = f"{path} {query_params} {headers} {safe_body or ''}"
     extension_match = re.search(r"\.([A-Za-z0-9]{1,12})$", normalized_path)
+    file_extension = extension_match.group(1).lower() if extension_match else None
     return NormalizedRequestFeatures(
         request_id=request_id,
         session_fingerprint=session_fingerprint,
@@ -149,6 +164,7 @@ def build_normalized_features(
         safe_query_values=query_params,
         safe_headers=headers,
         safe_body=safe_body,
-        file_extension=extension_match.group(1).lower() if extension_match else None,
+        file_extension=file_extension,
+        is_static_asset=file_extension in STATIC_ASSET_EXTENSIONS,
         ml_score=ml_score,
     )

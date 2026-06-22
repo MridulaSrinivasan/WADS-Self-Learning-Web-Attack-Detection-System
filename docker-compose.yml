@@ -95,6 +95,7 @@ services:
         condition: service_healthy
     volumes:
       - ./backend:/app
+      - ./models:/models
       - backend_logs:/app/logs
     networks:
       - wads-network

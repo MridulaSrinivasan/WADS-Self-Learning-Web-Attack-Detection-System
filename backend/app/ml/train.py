@@ -46,7 +46,15 @@ def run_training(
             for artifact in artifacts:
                 registry.register(artifact)
             if promote_best and artifacts:
-                best = max(artifacts, key=lambda item: item.metrics.get("f1", 0.0))
+                supervised = [item for item in artifacts if item.model_type != "isolation_forest"]
+                best = max(
+                    supervised,
+                    key=lambda item: (
+                        item.metrics.get("macro_f1", item.metrics.get("f1", 0.0))
+                        + item.metrics.get("attack_recall", 0.0)
+                        - item.metrics.get("fpr", 1.0)
+                    ),
+                )
                 registry.promote(best.model_name, best.version)
             report["trained"].extend(asdict(artifact) for artifact in artifacts)
         except Exception as exc:

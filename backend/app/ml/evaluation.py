@@ -14,6 +14,7 @@ from sklearn.metrics import (
     precision_score,
     recall_score,
     roc_auc_score,
+    classification_report,
 )
 
 
@@ -25,6 +26,7 @@ class EvaluationResult:
     confusion_matrix: list[list[int]]
     class_labels: list[int]
     notes: list[str] = field(default_factory=list)
+    per_class: dict[str, dict[str, float]] = field(default_factory=dict)
 
 
 def evaluate_predictions(
@@ -34,17 +36,23 @@ def evaluate_predictions(
 ) -> EvaluationResult:
     """Compute classification metrics without inventing unavailable values."""
     labels = sorted(np.unique(np.concatenate([y_true, y_pred])).tolist())
-    average = "binary" if len(labels) == 2 else "weighted"
     metrics = {
         "accuracy": float(accuracy_score(y_true, y_pred)),
-        "precision": float(precision_score(y_true, y_pred, average=average, zero_division=0)),
-        "recall": float(recall_score(y_true, y_pred, average=average, zero_division=0)),
-        "f1": float(f1_score(y_true, y_pred, average=average, zero_division=0)),
+        "precision": float(precision_score(y_true, y_pred, average="macro", zero_division=0)),
+        "recall": float(recall_score(y_true, y_pred, average="macro", zero_division=0)),
+        "f1": float(f1_score(y_true, y_pred, average="macro", zero_division=0)),
+        "macro_f1": float(f1_score(y_true, y_pred, average="macro", zero_division=0)),
     }
     matrix = confusion_matrix(y_true, y_pred, labels=labels)
     notes = []
-    metrics["fpr"] = _false_positive_rate(matrix)
-    metrics["fnr"] = _false_negative_rate(matrix)
+    normal_index = labels.index(0) if 0 in labels else 0
+    normal_label = labels[normal_index]
+    attack_true = y_true != normal_label
+    attack_pred = y_pred != normal_label
+    benign_mask = ~attack_true
+    metrics["fpr"] = float(np.mean(attack_pred[benign_mask])) if np.any(benign_mask) else 0.0
+    metrics["fnr"] = float(np.mean(~attack_pred[attack_true])) if np.any(attack_true) else 0.0
+    metrics["attack_recall"] = float(recall_score(attack_true, attack_pred, zero_division=0))
 
     if probabilities is not None:
         try:
@@ -66,6 +74,13 @@ def evaluate_predictions(
         confusion_matrix=matrix.astype(int).tolist(),
         class_labels=[int(label) for label in labels],
         notes=notes,
+        per_class={
+            str(key): {name: float(value) for name, value in values.items() if name != "support"}
+            for key, values in classification_report(
+                y_true, y_pred, labels=labels, output_dict=True, zero_division=0
+            ).items()
+            if isinstance(values, dict) and key not in {"macro avg", "weighted avg"}
+        },
     )
 
 

@@ -8,6 +8,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
+from .feature_schema import validate_feature_mapping
+
 
 @dataclass(frozen=True)
 class AnalystFeedbackRecord:
@@ -19,6 +21,8 @@ class AnalystFeedbackRecord:
     analyst_id: str
     comments: Optional[str]
     created_at: str
+    model_version: Optional[str] = None
+    feature_snapshot: Optional[dict[str, object]] = None
 
 
 class FeedbackStore:
@@ -36,6 +40,8 @@ class FeedbackStore:
         label: str,
         analyst_id: str,
         comments: Optional[str] = None,
+        model_version: Optional[str] = None,
+        feature_snapshot: Optional[dict[str, object]] = None,
     ) -> AnalystFeedbackRecord:
         """Store analyst feedback without raw sensitive payloads."""
         record = AnalystFeedbackRecord(
@@ -43,8 +49,12 @@ class FeedbackStore:
             dataset_family=dataset_family,
             label=label,
             analyst_id=analyst_id,
-            comments=comments,
+            comments=_safe_comment(comments),
             created_at=datetime.utcnow().isoformat(),
+            model_version=model_version,
+            feature_snapshot=(
+                validate_feature_mapping(feature_snapshot) if feature_snapshot is not None else None
+            ),
         )
         with self.path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(asdict(record)) + "\n")
@@ -59,3 +69,16 @@ class FeedbackStore:
             if line.strip():
                 records.append(AnalystFeedbackRecord(**json.loads(line)))
         return records
+
+
+def _safe_comment(value: Optional[str]) -> Optional[str]:
+    if value is None:
+        return None
+    import re
+
+    cleaned = re.sub(
+        r"(?i)(password|passwd|pwd|token|authorization|cookie)\s*[:=]\s*[^\s,;]+",
+        r"\1=[REDACTED]",
+        value,
+    )
+    return cleaned[:500]

@@ -549,8 +549,32 @@ async def activate_model(
     )
     if not metric_count or not training_count or (model.extra_metadata or {}).get("demo_seed"):
         raise HTTPException(status_code=409, detail={"error": "real_trained_model_required"})
+    metric_rows = (
+        (await db.execute(select(ModelMetric).where(ModelMetric.model_id == model_id)))
+        .scalars()
+        .all()
+    )
+    metric_values = {item.metric_name: item.metric_value for item in metric_rows}
+    settings = get_settings()
+    macro_f1 = metric_values.get("macro_f1", metric_values.get("f1"))
+    false_positive_rate = metric_values.get("fpr")
+    if (
+        macro_f1 is None
+        or false_positive_rate is None
+        or macro_f1 < settings.minimum_model_macro_f1
+        or false_positive_rate > settings.maximum_model_false_positive_rate
+    ):
+        raise HTTPException(status_code=409, detail={"error": "model_quality_threshold_failed"})
     active_models = (
-        (await db.execute(select(ModelArtifact).where(ModelArtifact.is_active.is_(True))))
+        (
+            await db.execute(
+                select(ModelArtifact).where(
+                    ModelArtifact.is_active.is_(True),
+                    ModelArtifact.model_name == model.model_name,
+                    ModelArtifact.id != model_id,
+                )
+            )
+        )
         .scalars()
         .all()
     )
@@ -576,14 +600,35 @@ async def rollback_model(
     model = await db.get(ModelArtifact, model_id)
     if not isinstance(model, ModelArtifact):
         raise HTTPException(status_code=404, detail={"error": "model_not_found"})
+    archived = (
+        (
+            await db.execute(
+                select(ModelArtifact)
+                .where(
+                    ModelArtifact.status == ModelStatus.ARCHIVED,
+                    ModelArtifact.id != model_id,
+                    ModelArtifact.model_name == model.model_name,
+                )
+                .order_by(ModelArtifact.updated_at.desc())
+                .limit(1)
+            )
+        )
+        .scalars()
+        .first()
+    )
+    if archived is None:
+        raise HTTPException(status_code=409, detail={"error": "rollback_target_unavailable"})
     model.is_active = False
     model.status = ModelStatus.ARCHIVED
     model.updated_at = datetime.utcnow()
-    _audit(db, "MODEL_ROLLBACK", "model", str(model_id), user, {})
+    archived.is_active = True
+    archived.status = ModelStatus.ACTIVE
+    archived.updated_at = datetime.utcnow()
+    _audit(db, "MODEL_ROLLBACK", "model", str(archived.id), user, {"from": str(model_id)})
     await db.commit()
     await db.refresh(model)
-    await websocket_manager.broadcast("model_status", _safe_model(model))
-    return _safe_model(model)
+    await websocket_manager.broadcast("model_status", _safe_model(archived))
+    return _safe_model(archived)
 
 
 @router.get("/training-runs", response_model=Page)
@@ -601,19 +646,43 @@ async def create_feedback(
     db: AsyncSession = Depends(get_db),
     user: dict[str, Any] = Depends(require_analyst),
 ) -> dict[str, Any]:
+    alert = await db.get(Alert, payload.alert_id)
+    if alert is None:
+        raise HTTPException(status_code=404, detail={"error": "alert_not_found"})
+    request = await db.get(HttpRequest, alert.request_id)
+    request_metadata = dict(request.extra_metadata or {}) if request is not None else {}
+    prediction = request_metadata.get("ml_prediction")
+    prediction = prediction if isinstance(prediction, dict) else {}
     feedback = AnalystFeedback(
         alert_id=payload.alert_id,
         label=_feedback_label(payload.label),
         analyst_id=payload.analyst_id,
-        comments=payload.comments,
+        comments=_safe_feedback_comment(payload.comments),
         used_in_training=False,
-        extra_metadata={},
+        extra_metadata={
+            "analyst_label": payload.label.lower().replace("-", "_"),
+            "model_version": prediction.get("model_version"),
+            "feature_snapshot": request_metadata.get("ml_feature_snapshot"),
+        },
     )
     db.add(feedback)
     _audit(db, "ANALYST_FEEDBACK", "alert", str(payload.alert_id), user, {"label": payload.label})
     await db.commit()
     await db.refresh(feedback)
     return {"id": str(feedback.id), "label": payload.label}
+
+
+def _safe_feedback_comment(value: Optional[str]) -> Optional[str]:
+    """Bound and redact free-form feedback before persistence."""
+    if value is None:
+        return None
+    import re
+
+    return re.sub(
+        r"(?i)(password|passwd|pwd|token|authorization|cookie)\s*[:=]\s*[^\s,;]+",
+        r"\1=[REDACTED]",
+        value,
+    )[:500]
 
 
 @router.get("/response-actions", response_model=Page)
@@ -810,7 +879,8 @@ def _safe_request(row: HttpRequest) -> dict[str, Any]:
         "source_ip_fingerprint": row.source_ip_fingerprint,
         "user_agent_fingerprint": row.user_agent_fingerprint,
         "risk_score": row.risk_score,
-        "request_risk_score": metadata.get("request_risk_score", row.risk_score),
+        "legacy_risk_score": row.risk_score,
+        "request_risk_score": metadata.get("request_risk_score"),
         "session_risk_score": metadata.get("session_risk_score", 0.0),
         "entity_risk_score": metadata.get("entity_risk_score", 0.0),
         "is_blocked": row.is_blocked,
@@ -921,6 +991,9 @@ def _safe_model(row: ModelArtifact) -> dict[str, Any]:
         "is_active": row.is_active,
         "metadata_path": row.metadata_path,
         "created_at": row.created_at.isoformat(),
+        "training_date": row.created_at.isoformat(),
+        "dataset": (row.extra_metadata or {}).get("dataset_name"),
+        "metadata": _safe_metadata(row.extra_metadata),
     }
 
 
@@ -1050,7 +1123,9 @@ def _feedback_label(value: str) -> FeedbackLabel:
     mapping = {
         "true_positive": FeedbackLabel.TRUE_POSITIVE,
         "false_positive": FeedbackLabel.FALSE_POSITIVE,
+        "benign": FeedbackLabel.FALSE_POSITIVE,
         "uncertain": FeedbackLabel.UNCERTAIN,
+        "needs_review": FeedbackLabel.UNCERTAIN,
     }
     normalized = value.lower().replace("-", "_")
     if normalized not in mapping:

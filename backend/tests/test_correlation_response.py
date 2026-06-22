@@ -281,8 +281,8 @@ async def test_allow_list_prevents_block(db_session):
 
 
 @pytest.mark.asyncio
-async def test_health_and_internal_traffic_never_blocked(db_session):
-    """Health/readiness and internal Docker-like traffic are protected."""
+async def test_health_is_protected_but_private_browser_source_can_be_blocked(db_session):
+    """Private source hints do not bypass policy, while health remains protected."""
     service = DefensiveResponseService(db_session, default_mode=ResponseMode.TEMP_SOURCE_BLOCK)
 
     health = await service.apply(
@@ -304,8 +304,10 @@ async def test_health_and_internal_traffic_never_blocked(db_session):
     )
 
     assert health.mode == ResponseMode.MONITOR
-    assert internal.mode == ResponseMode.MONITOR
-    assert (await db_session.execute(select(BlockedEntity))).scalars().all() == []
+    assert internal.mode == ResponseMode.TEMP_SOURCE_BLOCK
+    blocks = (await db_session.execute(select(BlockedEntity))).scalars().all()
+    assert len(blocks) == 1
+    assert blocks[0].entity_fingerprint == "src2"
 
 
 @pytest.mark.asyncio

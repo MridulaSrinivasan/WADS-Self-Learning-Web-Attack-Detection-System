@@ -130,6 +130,88 @@ def test_rule_false_positive_controls() -> None:
     assert [finding.category for finding in findings] == []
 
 
+def test_normal_product_search_has_no_ssrf_and_low_risk() -> None:
+    """Normal product search text and proxy internals are not SSRF input."""
+    engine = RuleEngine()
+    features = make_features(
+        path="/api/products/search?q=coffee-final-20260619",
+        query_params={"q": "coffee-final-20260619"},
+        headers={
+            "host": "localhost:8000",
+            "x-upstream-url": "http://demo-shop:3001/api/products/search",
+        },
+    )
+
+    findings = engine.evaluate(features)
+    risk = RiskScorer().score(
+        features,
+        findings,
+        behavior=type("Snapshot", (), {"anomaly_score": 0.0})(),
+    )
+
+    assert "ssrf" not in {finding.category for finding in findings}
+    assert findings == []
+    assert risk.score <= 5.0
+
+
+def test_static_asset_request_risk_is_capped_at_three() -> None:
+    """Ordinary static assets stay near zero even during a benign burst."""
+    features = make_features(path="/assets/catalog-card.svg", request_rate=120.0)
+
+    risk = RiskScorer().score(
+        features,
+        RuleEngine().evaluate(features),
+        behavior=type("Snapshot", (), {"anomaly_score": 40.0})(),
+    )
+
+    assert risk.score <= 3.0
+
+
+def test_user_controlled_ssrf_targets_are_detected() -> None:
+    """SSRF matching inspects user-controlled values, not proxy infrastructure."""
+    engine = RuleEngine()
+    loopback = make_features(
+        path="/api/products/search?url=http%3A%2F%2F127.0.0.1%2Fadmin",
+        query_params={"url": "http://127.0.0.1/admin"},
+    )
+    metadata = make_features(
+        path="/api/products/search?q=http%3A%2F%2F169.254.169.254%2F",
+        query_params={"q": "http://169.254.169.254/"},
+    )
+
+    assert "ssrf" in {finding.category for finding in engine.evaluate(loopback)}
+    assert "ssrf" in {finding.category for finding in engine.evaluate(metadata)}
+
+
+def test_static_assets_do_not_trigger_rate_detection() -> None:
+    """Static asset bursts are excluded from excessive request-rate rules."""
+    engine = RuleEngine()
+    for path in (
+        "/assets/app.js",
+        "/assets/app.css",
+        "/assets/product.svg",
+        "/favicon.ico",
+    ):
+        features = make_features(path=path, request_rate=120.0, endpoint_diversity=30)
+        categories = {finding.category for finding in engine.evaluate(features)}
+        assert "excessive_request_rate" not in categories
+
+
+def test_repeated_dynamic_api_requests_trigger_rate_detection() -> None:
+    """Meaningful dynamic/API bursts still trigger excessive-rate detection."""
+    engine = RuleEngine()
+    features = make_features(
+        path="/api/products/search?q=coffee",
+        query_params={"q": "coffee"},
+        request_rate=90.0,
+        endpoint_diversity=5,
+    )
+
+    categories = {finding.category for finding in engine.evaluate(features)}
+
+    assert "excessive_request_rate" in categories
+
+
 def test_rule_behavioral_categories() -> None:
     """Behavior-derived rules detect brute force and recon patterns."""
     engine = RuleEngine()
@@ -166,6 +248,24 @@ async def test_behavior_counters() -> None:
 
 
 @pytest.mark.asyncio
+async def test_behavior_rate_excludes_static_assets_and_expires_window() -> None:
+    """Dynamic request-rate counters ignore static assets and expire stale entries."""
+    redis = FakeRedis()
+    tracker = BehaviorTracker(redis, window_seconds=60)
+    dynamic = make_features(path="/api/products/search?q=coffee")
+    static = make_features(path="/assets/app.js")
+
+    first = await tracker.update(dynamic, now=100.0)
+    asset = await tracker.update(static, now=101.0)
+    expired = await tracker.update(dynamic, now=170.0)
+
+    assert first.request_rate == 1.0
+    assert asset.request_rate == 1.0
+    assert asset.endpoint_diversity == 1
+    assert expired.request_rate == 1.0
+
+
+@pytest.mark.asyncio
 async def test_redis_fallback_does_not_raise() -> None:
     """Redis failure returns a fallback snapshot instead of raising."""
     tracker = BehaviorTracker(FailingRedis(), window_seconds=60)
@@ -199,7 +299,7 @@ def test_risk_scoring_components() -> None:
     assert 0.0 <= risk.score <= 100.0
     assert risk.components["rule_score"] > 0
     assert risk.components["endpoint_sensitivity"] == 15.0
-    assert risk.components["ml_score"] == 6.4
+    assert risk.components["ml_score"] == 20.0
 
 
 def test_severity_minimums_for_injection_findings() -> None:
@@ -231,6 +331,27 @@ def test_severity_minimums_for_injection_findings() -> None:
 
     assert xss.score >= 60.0
     assert sqli.score >= 80.0
+
+
+def test_ml_confidence_gating_keeps_benign_low_and_raises_high_confidence() -> None:
+    """ML contributes only above threshold and history stays outside request risk."""
+    scorer = RiskScorer()
+    behavior = type("Snapshot", (), {"anomaly_score": 0.0})()
+    benign = scorer.score(
+        make_features(path="/api/products/search?q=coffee", ml_score=20.0),
+        [],
+        behavior,
+        entity_history=99.0,
+    )
+    attack = scorer.score(
+        make_features(path="/api/products/search?q=probe", ml_score=95.0),
+        [],
+        behavior,
+    )
+
+    assert benign.score <= 5.0
+    assert attack.score >= 60.0
+    assert benign.components["entity_history"] == 0.0
 
 
 @pytest.mark.asyncio

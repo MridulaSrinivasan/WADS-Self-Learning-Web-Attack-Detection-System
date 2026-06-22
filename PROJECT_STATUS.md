@@ -2,6 +2,45 @@
 
 Last updated: 2026-06-19
 
+## 2026-06-19 ML Integration and Risk Calibration
+
+Training and live inference now share the versioned `wads-http-v1` feature contract. Dataset validation passed for the local CSIC 2010 and CICIDS2017 CSVs. A bounded 3,000-row smoke run registered real artifacts and activated calibrated CSIC XGBoost version `20260619180927` after its quality gate passed: macro F1 `0.7978`, attack recall `0.5667`, and benign false-positive rate `0.0185`. The fitted imputation/scaling/encoding pipeline, schema hash, label mapping, metrics, fingerprint, timestamp, threshold, calibration flag, and library versions are stored with the artifact.
+
+Live proxy inference uses the active compatible HTTP model, caches it by version, rejects incompatible schemas, persists only safe feature snapshots and prediction metadata, and fails open to rule/behavior detection. Request, session, and entity risk remain distinct. Normal/static requests are capped while deterministic SQLi and XSS floors remain 80 and 60 respectively.
+
+Local validation completed so far:
+
+- Dataset validation: passed.
+- Bounded training, registration, quality-gated activation, and benign inference smoke test: passed.
+- Backend Ruff: passed.
+- Backend Pytest: 128 passed.
+
+Docker rebuild and live container traffic validation must be rerun after the final frontend and formatting checks; no completion claim is made until those checks pass.
+
+## 2026-06-19 SSRF and Request-Rate False Positive Fix
+
+Fixed false-positive SSRF and excessive request-rate detections on normal demo-shop searches. SSRF detection now inspects only user-controlled query values and body content, including explicitly supported URL-like parameters, and no longer scans `PROXY_UPSTREAM_URL`, constructed forwarding URLs, Docker service names, trusted internal target hostnames, or request headers as attack input. Static assets are marked explicitly and excluded from dynamic request-rate, endpoint diversity, auth failure, 4xx, and recent sequence counters.
+
+Detection behavior now distinguishes general page-load traffic from meaningful dynamic/API traffic. Static assets such as `.js`, `.css`, `.svg`, `.png`, `.jpg`, `.jpeg`, `.gif`, `.ico`, `.woff`, `.woff2`, and `.map` do not trigger excessive-rate or repeated-attack findings. Dynamic API bursts above threshold still trigger rate detection, and Redis-backed counters still expire entries outside the configured window.
+
+Validation results:
+
+- Local backend Ruff: passed.
+- Local backend Black: passed, 78 files unchanged.
+- Local backend MyPy: passed, no issues in 78 source files.
+- Local backend Pytest: passed, 128 tests.
+- `docker compose up -d --build backend`: passed.
+- Docker backend Ruff: passed.
+- Docker backend Black: passed, 78 files unchanged.
+- Docker backend MyPy: passed, no issues in 78 source files.
+- Docker backend Pytest: passed, 128 tests.
+
+Live verification:
+
+- Generated unique browser-style search `coffee-final-20260619014614`.
+- Persisted Live Traffic row: `request_risk_score=0.31`, `decision=allowed`, `response_status=200`.
+- Detection categories were empty; no `ssrf` or `excessive_request_rate` finding was created.
+
 ## 2026-06-19 Request Risk Separation and Enforcement Fix
 
 Fixed request/session/entity risk separation for live proxy traffic. `HttpRequest.risk_score` now represents the current request risk used by Live Traffic, while `request_risk_score`, `session_risk_score`, and `entity_risk_score` are also persisted separately in request metadata and exposed by the traffic API. Session and entity risk still accumulate historical activity, but they no longer overwrite harmless current-request rows such as static assets and normal searches.
@@ -288,3 +327,44 @@ Focused resilience checks:
 ## Exact Next Phase
 
 Stop after this stabilization phase. The next development phase, if requested later, should be a hardening pass: add frontend `typecheck`/test scripts, code-split the dashboard bundle, emit WebSocket events from every live mutation path, and run full-dataset ML training with explicit model promotion.
+
+## Authoritative Validation Snapshot — 2026-06-21
+
+This section supersedes older status notes above where they conflict.
+
+- Docker build/start and Alembic upgrade passed. Backend, demo-shop, PostgreSQL, and Redis
+  are healthy; frontend and Juice Shop are running.
+- The backend container loads `/models/candidates/http_request_xgboost/20260620141033`.
+  Its embedded preprocessing pipeline, feature schema, label mapping, threshold, metrics,
+  and model file are present and compatible.
+- Container checks passed: backend Ruff, MyPy, and Pytest; frontend lint, focused tests, and
+  production build; demo-shop Pytest.
+- Live request results: normal product and normal hyphenated searches `0.28`, SVG `3.0`,
+  first failed login `15.0`, encoded XSS `65.68`, and encoded SQL injection `80.0`.
+  Failed-login risk increases across repeated failures and triggers brute-force rules at the
+  configured fifth failure.
+- Live ML telemetry includes model version, predicted class, attack probability, inference
+  duration, safe feature snapshot, detections, separate request/session/entity scores, and
+  explainable risk components. `anomaly_score` is `null` because no anomaly model is active.
+- Strict blocking with threshold `60` returned safe JSON `403` responses with
+  `decision=blocked` and `forwarded=false`; uniquely marked blocked traffic did not appear in
+  demo-shop logs. Response actions and audit records were persisted.
+- Broad private/local-IP blocking exemptions were removed. Health/readiness/metrics and
+  explicit allow-lists remain protected.
+- Dashboard APIs returned real, non-empty live data for traffic, alerts, sessions, attack
+  chains, models, response actions, audits, and settings. Alert actions, session block/unblock,
+  settings save/reset, and same-family model rollback/reactivation were exercised live.
+  Notification read state is implemented locally in the dashboard notification center.
+- Controlled-marker scans of PostgreSQL data, container logs, API responses, and model
+  metadata found no raw passwords, cookies, bearer tokens, or sensitive body markers.
+- Model `20260620141033` remains active. The RandomForest candidate improves macro F1/FPR
+  but reduces attack recall, so it was not promoted.
+
+Exact remaining limitations:
+
+- The active HTTP classifier has attack recall `0.567`; promotion remains conservative.
+- No IsolationForest artifact passes the active quality gate, so live anomaly scores remain
+  unavailable rather than fabricated.
+- Vite reports a non-failing large-chunk warning.
+- Repository-wide historical Black drift is not reformatted here. Only Python files modified
+  in this final pass were formatted and checked.
