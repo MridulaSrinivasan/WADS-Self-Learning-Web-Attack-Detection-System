@@ -8,7 +8,7 @@ from uuid import uuid4
 import pytest
 from sqlalchemy import select
 
-from app.detection.behavior import BehaviorTracker
+from app.detection.behavior import BehaviorSnapshot, BehaviorTracker
 from app.detection.features import NormalizedRequestFeatures, build_normalized_features
 from app.detection.rules import RuleEngine
 from app.detection.service import DetectionService
@@ -198,18 +198,26 @@ def test_static_assets_do_not_trigger_rate_detection() -> None:
 
 
 def test_repeated_dynamic_api_requests_trigger_rate_detection() -> None:
-    """Meaningful dynamic/API bursts still trigger excessive-rate detection."""
+    """High-rate non-commerce API bursts still trigger rate detection."""
     engine = RuleEngine()
     features = make_features(
-        path="/api/products/search?q=coffee",
-        query_params={"q": "coffee"},
-        request_rate=90.0,
+        path="/api/reports/export",
+        request_rate=120.0,
         endpoint_diversity=5,
     )
 
     categories = {finding.category for finding in engine.evaluate(features)}
 
     assert "excessive_request_rate" in categories
+
+
+def test_frontend_commerce_api_bursts_do_not_trigger_rate_detection() -> None:
+    """Product, cart, and checkout traffic is normal even during page activity."""
+    engine = RuleEngine()
+    for path in ("/api/products", "/api/products/search", "/api/cart", "/api/checkout"):
+        features = make_features(path=path, request_rate=140.0, endpoint_diversity=8)
+        categories = {finding.category for finding in engine.evaluate(features)}
+        assert "excessive_request_rate" not in categories
 
 
 def test_rule_behavioral_categories() -> None:
@@ -298,8 +306,10 @@ def test_risk_scoring_components() -> None:
 
     assert 0.0 <= risk.score <= 100.0
     assert risk.components["rule_score"] > 0
-    assert risk.components["endpoint_sensitivity"] == 15.0
-    assert risk.components["ml_score"] == 20.0
+    assert risk.components["endpoint_sensitivity"] == 12.0
+    assert risk.components["ml_score"] > 0.0
+    assert risk.components["session_context_used"] == 0.0
+    assert risk.components["final_request_risk_score"] == risk.score
 
 
 def test_severity_minimums_for_injection_findings() -> None:
@@ -333,8 +343,8 @@ def test_severity_minimums_for_injection_findings() -> None:
     assert sqli.score >= 80.0
 
 
-def test_ml_confidence_gating_keeps_benign_low_and_raises_high_confidence() -> None:
-    """ML contributes only above threshold and history stays outside request risk."""
+def test_ml_confidence_gating_requires_current_request_corroboration() -> None:
+    """Even a high ML probability cannot make benign commerce high risk by itself."""
     scorer = RiskScorer()
     behavior = type("Snapshot", (), {"anomaly_score": 0.0})()
     benign = scorer.score(
@@ -343,15 +353,126 @@ def test_ml_confidence_gating_keeps_benign_low_and_raises_high_confidence() -> N
         behavior,
         entity_history=99.0,
     )
-    attack = scorer.score(
+    uncorroborated = scorer.score(
         make_features(path="/api/products/search?q=probe", ml_score=95.0),
         [],
         behavior,
     )
 
     assert benign.score <= 5.0
-    assert attack.score >= 60.0
+    assert uncorroborated.score <= 5.0
+    assert uncorroborated.components["ml_score"] == 0.0
     assert benign.components["entity_history"] == 0.0
+
+
+@pytest.mark.parametrize(
+    ("path", "query_params", "maximum"),
+    [
+        ("/api/products/search?q=laptop", {"q": "laptop"}, 5.0),
+        (
+            "/api/products/search?q=laptop&category=Home",
+            {"q": "laptop", "category": "Home"},
+            5.0,
+        ),
+        (
+            "/api/products/search?q=laptop&category=Electronics",
+            {"q": "laptop", "category": "Electronics"},
+            5.0,
+        ),
+        ("/api/cart", {}, 8.0),
+        ("/api/checkout", {}, 10.0),
+        ("/api/login", {}, 8.0),
+    ],
+)
+def test_normal_shopping_request_ranges(
+    path: str, query_params: dict[str, str], maximum: float
+) -> None:
+    """Ordinary commerce actions remain low risk despite weak ML suspicion."""
+    features = make_features(path=path, query_params=query_params, ml_score=74.0)
+    findings = RuleEngine().evaluate(features)
+
+    risk = RiskScorer().score(features, findings, BehaviorSnapshot())
+
+    assert findings == []
+    assert 0.0 <= risk.score <= maximum
+
+
+def test_failed_login_risk_increases_gradually_and_brute_force_starts_at_five() -> None:
+    """Each failed login moves through a bounded curve; brute force starts at five."""
+    scorer = RiskScorer()
+    engine = RuleEngine()
+    expected_ranges = [(10, 20), (20, 35), (35, 50), (50, 65), (65, 85)]
+    scores: list[float] = []
+
+    for count, (lower, upper) in enumerate(expected_ranges, start=1):
+        features = make_features(
+            path="/api/login",
+            method="POST",
+            response_status=401,
+            auth_failure_count=count,
+            status_4xx_count=count,
+            ml_score=90.0,
+        )
+        findings = engine.evaluate(features)
+        categories = {finding.category for finding in findings}
+        risk = scorer.score(
+            features,
+            findings,
+            BehaviorSnapshot(auth_failure_count=count, status_4xx_count=count),
+        )
+        scores.append(risk.score)
+        assert lower <= risk.score <= upper
+        assert ("brute_force" in categories) is (count >= 5)
+
+    assert scores == sorted(scores)
+
+
+def test_strong_rules_override_uncertain_or_benign_ml() -> None:
+    """ML never suppresses deterministic XSS and SQL injection floors."""
+    engine = RuleEngine()
+    scorer = RiskScorer()
+    xss = make_features(
+        path="/api/products/search?q=<img src=x onerror=alert(1)>",
+        query_params={"q": "<img src=x onerror=alert(1)>"},
+        ml_score=5.0,
+    )
+    sqli = make_features(
+        path="/api/products/search?q=' OR '1'='1",
+        query_params={"q": "' OR '1'='1"},
+        ml_score=5.0,
+    )
+
+    xss_risk = scorer.score(xss, engine.evaluate(xss), BehaviorSnapshot())
+    sqli_risk = scorer.score(sqli, engine.evaluate(sqli), BehaviorSnapshot())
+
+    assert xss_risk.score >= 60.0
+    assert sqli_risk.score >= 80.0
+    for risk in (xss_risk, sqli_risk):
+        assert risk.components["final_request_risk_score"] == risk.score
+        assert set(
+            (
+                "rule_score",
+                "behavior_score",
+                "ml_score",
+                "anomaly_score",
+                "endpoint_sensitivity",
+                "repeated_failures",
+                "repeated_attacks",
+                "session_context_used",
+            )
+        ) <= risk.components.keys()
+
+
+@pytest.mark.parametrize("path", ["/admin", "/api/admin", "/api/users"])
+def test_admin_probing_is_moderate_by_itself(path: str) -> None:
+    """A single admin/user-directory probe is notable but not a critical attack."""
+    features = make_features(path=path, response_status=401, ml_score=50.0)
+    findings = RuleEngine().evaluate(features)
+
+    risk = RiskScorer().score(features, findings, BehaviorSnapshot())
+
+    assert "sensitive_endpoint_probing" in {finding.category for finding in findings}
+    assert 20.0 <= risk.score <= 40.0
 
 
 @pytest.mark.asyncio

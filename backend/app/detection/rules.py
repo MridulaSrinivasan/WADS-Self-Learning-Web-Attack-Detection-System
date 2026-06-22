@@ -98,6 +98,13 @@ class DetectionRule:
         elif self.category == "excessive_request_rate":
             if features.is_static_asset or not self._is_dynamic_rate_candidate(features):
                 return None
+        elif self.category == "scanner_recon":
+            is_probe = features.response_status in (401, 403, 404) or any(
+                marker in features.normalized_path
+                for marker in ("/admin", "/.env", "/config", "/backup", "/wp-admin")
+            )
+            if not is_probe:
+                return None
 
         if self.patterns and self.category != "ssrf":
             matched = [pattern for pattern in self.patterns if re.search(pattern, text, re.I)]
@@ -178,6 +185,15 @@ class DetectionRule:
         )
 
     def _is_dynamic_rate_candidate(self, features: NormalizedRequestFeatures) -> bool:
+        normal_commerce_prefixes = (
+            "/api/products",
+            "/api/cart",
+            "/api/checkout",
+            "/api/orders",
+            "/api/profile",
+        )
+        if features.normalized_path.startswith(normal_commerce_prefixes):
+            return False
         return (
             features.normalized_path.startswith("/api/")
             or features.normalized_path in {"/login", "/signin", "/auth", "/admin"}
@@ -223,7 +239,12 @@ def default_rules() -> list[DetectionRule]:
             "sql_injection",
             "critical",
             0.9,
-            patterns=(r"\bunion\s+select\b", r"or\s+1\s*=\s*1", r"sleep\s*\(", r"--\s*$"),
+            patterns=(
+                r"\bunion\s+select\b",
+                r"\bor\s+['\"]?1['\"]?\s*=\s*['\"]?1['\"]?",
+                r"sleep\s*\(",
+                r"--\s*$",
+            ),
             owasp="A03:2021 Injection",
             mitre="T1190",
         ),
@@ -332,7 +353,7 @@ def default_rules() -> list[DetectionRule]:
             "excessive_request_rate",
             "medium",
             0.7,
-            min_request_rate=60,
+            min_request_rate=100,
             mitre="T1499",
         ),
         DetectionRule(
@@ -349,7 +370,14 @@ def default_rules() -> list[DetectionRule]:
             "sensitive_endpoint_probing",
             "medium",
             0.78,
-            sensitive_paths=("/admin", "/.env", "/wp-admin", "/config", "/backup"),
+            sensitive_paths=(
+                "/admin",
+                "/api/users",
+                "/.env",
+                "/wp-admin",
+                "/config",
+                "/backup",
+            ),
             mitre="T1595",
         ),
         DetectionRule(

@@ -420,14 +420,18 @@ function RequestDetailsDrawer({ data, onClose }: { data: TrafficRequest; onClose
   const ml = isRecord(metadata.ml_prediction) ? metadata.ml_prediction : null
   return (
     <Drawer title="Request details" onClose={onClose}>
-      <Section title="Request risk">
+      <Section title="Risk overview">
+        <DetailObject data={{
+          'Request risk': data.request_risk_score,
+          'Session risk': data.session_risk_score,
+          'Source risk': data.entity_risk_score,
+        }} />
+      </Section>
+      <Section title="Request risk explanation">
         <DetailObject data={{
           rule_detections: metadata.detection_categories ?? [],
           behavior_detections: metadata.behavior_detections ?? [],
           risk_components: metadata.risk_components ?? {},
-          final_request_risk: data.request_risk_score,
-          session_risk: data.session_risk_score,
-          entity_risk: data.entity_risk_score,
         }} />
       </Section>
       <Section title="ML inference">

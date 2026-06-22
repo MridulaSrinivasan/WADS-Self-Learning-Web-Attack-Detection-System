@@ -6,7 +6,7 @@ import logging
 import time
 import zlib
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional, Any, Callable, cast
 from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
@@ -556,23 +556,35 @@ class ProxyHandler:
         profile = await self.session.scalar(
             select(SessionProfile).where(SessionProfile.session_id_fingerprint == session_fp)
         )
-        error_count = profile.error_count if isinstance(profile, SessionProfile) else 0
         previous_risk = profile.risk_score if isinstance(profile, SessionProfile) else 0.0
         session_age_seconds = 0.0
         if isinstance(profile, SessionProfile):
             session_age_seconds = max((profile.last_seen - profile.first_seen).total_seconds(), 0.0)
 
+        behavior_cutoff = datetime.utcnow() - timedelta(
+            seconds=self.settings.behavior_window_seconds
+        )
         session_requests = list(
             (
                 await self.session.execute(
-                    select(HttpRequest).where(HttpRequest.session_id == session_fp)
+                    select(HttpRequest).where(
+                        HttpRequest.session_id == session_fp,
+                        HttpRequest.timestamp >= behavior_cutoff,
+                    )
                 )
             ).scalars()
         )
         session_paths = [item.path for item in session_requests]
         dynamic_paths = [item for item in session_paths if not self._is_static_asset_path(item)]
         request_count = len(dynamic_paths)
+        request_rate = request_count * (60.0 / self.settings.behavior_window_seconds)
         endpoint_count = len(set(dynamic_paths))
+        error_count = sum(
+            1
+            for item in session_requests
+            if not self._is_static_asset_path(item.path)
+            and 400 <= int((item.extra_metadata or {}).get("response_status") or 0) < 500
+        )
         is_current_auth_failure = status_code in (401, 403) and any(
             marker in urlparse(path).path.lower() for marker in ("/login", "/signin", "/auth")
         )
@@ -606,7 +618,7 @@ class ProxyHandler:
                 if request_metadata.get("request_body") is not None
                 else None
             ),
-            request_rate=float(request_count),
+            request_rate=request_rate,
             endpoint_diversity=endpoint_count,
             session_age_seconds=session_age_seconds,
             previous_risk=previous_risk,
@@ -618,7 +630,7 @@ class ProxyHandler:
         )
         if not behavior.redis_available:
             behavior = BehaviorSnapshot(
-                request_rate=float(request_count),
+                request_rate=request_rate,
                 auth_failure_count=auth_failure_count,
                 endpoint_diversity=endpoint_count,
                 status_4xx_count=error_count,

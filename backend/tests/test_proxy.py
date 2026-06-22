@@ -635,8 +635,50 @@ class TestProxyHandler:
                 "Test",
             )
 
-        assert 5.0 <= metadata["request_risk_score"] <= 15.0
-        assert metadata["risk_components"]["repeated_failures"] == 5.0
+        assert 10.0 <= metadata["request_risk_score"] <= 20.0
+        assert metadata["risk_components"]["repeated_failures"] == 14.0
+
+    @pytest.mark.asyncio
+    async def test_failed_logins_rise_gradually_and_alert_only_at_threshold(
+        self, settings, db_session
+    ):
+        """Live proxy failures follow the calibrated curve before brute-force alerting."""
+        handler = ProxyHandler(settings, db_session)
+        headers = {"User-Agent": "Test", "Cookie": "session=gradual-login"}
+        expected_ranges = [(10, 20), (20, 35), (35, 50), (50, 65), (65, 85)]
+        scores: list[float] = []
+
+        with patch.object(handler, "_forward_request") as mock_forward:
+            mock_forward.return_value = (
+                401,
+                b'{"error":"invalid"}',
+                {"Content-Type": "application/json"},
+            )
+            for attempt, (lower, upper) in enumerate(expected_ranges, start=1):
+                _, _, _, metadata = await handler.proxy_request(
+                    "POST",
+                    "/api/login",
+                    headers,
+                    f'{{"email":"a","password":"bad-{attempt}"}}'.encode(),
+                    "203.0.113.31",
+                    "Test",
+                )
+                score = metadata["request_risk_score"]
+                scores.append(score)
+                assert lower <= score <= upper
+
+                brute_alerts = list(
+                    (
+                        await db_session.execute(
+                            select(Alert).where(Alert.alert_type == "brute_force")
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                assert bool(brute_alerts) is (attempt >= 5)
+
+        assert scores == sorted(scores)
 
     @pytest.mark.asyncio
     async def test_proxy_blocks_before_forward_in_temporary_block_mode(self, settings, db_session):
