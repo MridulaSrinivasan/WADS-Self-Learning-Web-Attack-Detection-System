@@ -2,31 +2,32 @@ import { QueryClient, QueryClientProvider, useMutation, useQuery, useQueryClient
 import {
   Activity,
   AlertTriangle,
+  BarChart3,
   Bell,
   Blocks,
   Brain,
-  ChevronLeft,
   ChevronRight,
+  Download,
+  Eye,
   Filter,
-  Gauge,
   GitBranch,
-  HeartPulse,
-  ListChecks,
+  History,
   Lock,
   Menu,
   Pause,
   Play,
+  RefreshCcw,
   Search,
   Server,
   Settings,
   Shield,
   ShieldAlert,
   SlidersHorizontal,
-  Users,
   Wifi,
   WifiOff,
 } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { type ReactNode, useEffect, useMemo, useState } from 'react'
+import { BrowserRouter, Navigate, NavLink, Route, Routes } from 'react-router-dom'
 import {
   Bar,
   BarChart,
@@ -43,19 +44,17 @@ import {
 } from 'recharts'
 import { DataTable, type Column } from './components/DataTable'
 import { Badge, Drawer, EmptyState, ErrorState, LoadingSkeleton, MethodBadge, RiskBadge, Section, Spinner, StatusBadge } from './components/ui'
-import { useDashboardData } from './hooks/useApi'
 import { useDashboardSocket } from './hooks/useWebSocket'
-import { api } from './services/api'
 import { requestRiskDisplay } from './riskDisplay.js'
+import { api } from './services/api'
 import type {
   Alert,
   AttackChain,
   AuditLog,
-  DetectionRule,
-  EntityRisk,
+  BlockedEntity,
   ModelArtifact,
+  ModelMetric,
   ResponseAction,
-  SessionProfile,
   SystemSetting,
   TrafficRequest,
   WebSocketEvent,
@@ -63,62 +62,53 @@ import type {
 
 const queryClient = new QueryClient()
 
-type PageId =
-  | 'overview'
-  | 'traffic'
-  | 'alerts'
-  | 'chains'
-  | 'risk'
-  | 'rules'
-  | 'models'
-  | 'actions'
-  | 'health'
-  | 'settings'
-
-const navItems: Array<{ id: PageId; label: string; icon: typeof Activity }> = [
-  { id: 'overview', label: 'Overview', icon: Gauge },
-  { id: 'traffic', label: 'Live Traffic', icon: Activity },
-  { id: 'alerts', label: 'Alerts', icon: ShieldAlert },
-  { id: 'chains', label: 'Attack Chains', icon: GitBranch },
-  { id: 'risk', label: 'Sessions & Risk', icon: Users },
-  { id: 'rules', label: 'Detection Rules', icon: ListChecks },
-  { id: 'models', label: 'Models', icon: Brain },
-  { id: 'actions', label: 'Response & Audit', icon: Blocks },
-  { id: 'health', label: 'System Health', icon: HeartPulse },
-  { id: 'settings', label: 'Settings', icon: Settings },
+const navItems = [
+  { path: '/live', label: 'Live Monitor', icon: Activity },
+  { path: '/history', label: 'History', icon: History },
+  { path: '/alerts', label: 'Alerts', icon: ShieldAlert },
+  { path: '/attack-chains', label: 'Attack Chains', icon: GitBranch },
+  { path: '/models', label: 'Models', icon: Brain },
+  { path: '/response-audit', label: 'Response & Audit', icon: Blocks },
+  { path: '/analytics', label: 'Analytics', icon: BarChart3 },
+  { path: '/settings', label: 'Settings', icon: Settings },
 ]
+
+const categories = ['xss', 'sql_injection', 'brute_force', 'path_traversal', 'command_injection', 'ssrf', 'recon', 'normal']
+const severities = ['low', 'medium', 'high', 'critical']
 
 function App() {
   return (
     <QueryClientProvider client={queryClient}>
-      <DashboardApp />
+      <BrowserRouter>
+        <DashboardApp />
+      </BrowserRouter>
     </QueryClientProvider>
   )
 }
 
 function DashboardApp() {
-  const [activePage, setActivePage] = useState<PageId>('overview')
   const [collapsed, setCollapsed] = useState(false)
-  const [query, setQuery] = useState('')
-  const [dateRange, setDateRange] = useState('24h')
-  const [savedFilter, setSavedFilter] = useState('All')
+  const [mobileOpen, setMobileOpen] = useState(false)
   const [paused, setPaused] = useState(false)
   const socket = useDashboardSocket(paused)
   const client = useQueryClient()
+  const health = useQuery({ queryKey: ['health'], queryFn: api.health, refetchInterval: 15000 })
+  const settings = useQuery({ queryKey: ['settings'], queryFn: api.settings, refetchInterval: 30000 })
+  const models = useQuery({ queryKey: ['models', 'active'], queryFn: () => api.models({ active: true }), refetchInterval: 30000 })
 
   useEffect(() => {
     const latest = socket.events[0]
     if (!latest) return
     const affected: Record<string, string[][]> = {
-      traffic_created: [['summary'], ['requests']],
-      alert_created: [['summary'], ['alerts']],
-      risk_updated: [['summary'], ['sessions'], ['entity-risks'], ['requests']],
-      attack_chain_updated: [['summary'], ['chains']],
-      response_action_created: [['summary'], ['response-actions'], ['actions'], ['audits']],
-      block_created: [['summary'], ['entity-risks'], ['sessions'], ['actions'], ['audits']],
-      block_updated: [['summary'], ['entity-risks'], ['sessions'], ['actions'], ['audits']],
-      settings_updated: [['settings'], ['actions'], ['audits']],
-      notification_read: [['settings']],
+      traffic_created: [['requests'], ['analytics']],
+      alert_created: [['alerts'], ['analytics']],
+      risk_updated: [['requests'], ['analytics']],
+      attack_chain_updated: [['chains'], ['analytics']],
+      response_action_created: [['response-actions'], ['audits']],
+      block_created: [['blocked-entities'], ['response-actions'], ['audits']],
+      block_updated: [['blocked-entities'], ['response-actions'], ['audits']],
+      settings_updated: [['settings']],
+      model_status: [['models']],
     }
     affected[latest.type]?.forEach((queryKey) => {
       void client.invalidateQueries({ queryKey })
@@ -126,32 +116,31 @@ function DashboardApp() {
   }, [client, socket.events])
 
   return (
-    <div className="min-h-screen bg-zinc-950 text-zinc-100">
+    <div className="min-h-screen bg-[#080b10] text-zinc-100">
       <div className="flex min-h-screen">
-        <Sidebar activePage={activePage} collapsed={collapsed} onCollapse={() => setCollapsed((value) => !value)} onNavigate={setActivePage} />
+        <Sidebar collapsed={collapsed} mobileOpen={mobileOpen} onCollapse={() => setCollapsed((value) => !value)} onCloseMobile={() => setMobileOpen(false)} />
         <div className="min-w-0 flex-1">
           <TopBar
-            query={query}
-            setQuery={setQuery}
-            dateRange={dateRange}
-            setDateRange={setDateRange}
-            savedFilter={savedFilter}
-            setSavedFilter={setSavedFilter}
+            backendStatus={health.data?.status ?? (health.isError ? 'offline' : 'checking')}
             socketStatus={socket.status}
-            events={socket.events}
+            responseMode={settingValue(settings.data?.items, 'response_mode') ?? 'unknown'}
+            modelVersion={models.data?.items[0]?.version ?? 'none'}
+            onRefresh={() => void client.invalidateQueries()}
+            onMenu={() => setMobileOpen(true)}
           />
-          <main className="mx-auto max-w-[1600px] px-4 py-4 md:px-6">
-            <DemoNotice />
-            {activePage === 'overview' && <Overview query={query} />}
-            {activePage === 'traffic' && <LiveTraffic query={query} paused={paused} setPaused={setPaused} events={socket.events} />}
-            {activePage === 'alerts' && <AlertsPage query={query} />}
-            {activePage === 'chains' && <ChainsPage query={query} />}
-            {activePage === 'risk' && <RiskPage query={query} />}
-            {activePage === 'rules' && <RulesPage query={query} />}
-            {activePage === 'models' && <ModelsPage query={query} />}
-            {activePage === 'actions' && <ActionsPage query={query} />}
-            {activePage === 'health' && <HealthPage events={socket.events} />}
-            {activePage === 'settings' && <SettingsPage query={query} />}
+          <main className="mx-auto max-w-[1680px] px-4 py-5 md:px-6">
+            <Routes>
+              <Route path="/" element={<Navigate to="/live" replace />} />
+              <Route path="/live" element={<LiveMonitorPage paused={paused} setPaused={setPaused} events={socket.events} />} />
+              <Route path="/history" element={<HistoryPage />} />
+              <Route path="/alerts" element={<AlertsPage />} />
+              <Route path="/attack-chains" element={<AttackChainsPage />} />
+              <Route path="/models" element={<ModelsPage />} />
+              <Route path="/response-audit" element={<ResponseAuditPage />} />
+              <Route path="/analytics" element={<AnalyticsPage />} />
+              <Route path="/settings" element={<SettingsPage />} />
+              <Route path="*" element={<Navigate to="/live" replace />} />
+            </Routes>
           </main>
         </div>
       </div>
@@ -160,253 +149,551 @@ function DashboardApp() {
 }
 
 function Sidebar({
-  activePage,
   collapsed,
+  mobileOpen,
   onCollapse,
-  onNavigate,
+  onCloseMobile,
 }: {
-  activePage: PageId
   collapsed: boolean
+  mobileOpen: boolean
   onCollapse: () => void
-  onNavigate: (page: PageId) => void
+  onCloseMobile: () => void
 }) {
-  return (
-    <aside className={`${collapsed ? 'w-16' : 'w-64'} hidden border-r border-zinc-800 bg-zinc-950 transition-all md:block`}>
-      <div className="flex h-14 items-center justify-between border-b border-zinc-800 px-3">
-        <div className="flex items-center gap-2">
-          <Shield className="h-6 w-6 text-cyan-400" />
-          {!collapsed ? <span className="font-semibold">WADS SOC</span> : null}
+  const sidebar = (
+    <aside className={`${collapsed ? 'md:w-20' : 'md:w-72'} flex h-full w-72 shrink-0 flex-col border-r border-white/10 bg-[#0c1118] transition-all`}>
+      <div className="flex h-16 items-center justify-between border-b border-white/10 px-4">
+        <div className="flex min-w-0 items-center gap-3">
+          <div className="grid h-9 w-9 place-items-center rounded bg-cyan-500/15 text-cyan-300 ring-1 ring-cyan-500/30">
+            <Shield className="h-5 w-5" />
+          </div>
+          {!collapsed ? (
+            <div className="min-w-0">
+              <div className="font-semibold tracking-wide">WADS SOC</div>
+              <div className="text-xs text-emerald-300">Monitoring active</div>
+            </div>
+          ) : null}
         </div>
-        <button className="rounded p-1 text-zinc-400 hover:bg-zinc-900" onClick={onCollapse} aria-label="Collapse sidebar">
-          {collapsed ? <ChevronRight className="h-4 w-4" /> : <ChevronLeft className="h-4 w-4" />}
+        <button className="hidden rounded p-2 text-zinc-400 hover:bg-white/5 md:block" onClick={onCollapse} aria-label="Collapse sidebar">
+          <ChevronRight className={`h-4 w-4 transition ${collapsed ? '' : 'rotate-180'}`} />
         </button>
       </div>
-      <nav className="space-y-1 p-2" aria-label="Primary">
+      <nav className="space-y-1 p-3" aria-label="Primary navigation">
         {navItems.map((item) => {
           const Icon = item.icon
-          const active = item.id === activePage
           return (
-            <button
-              key={item.id}
-              className={`flex w-full items-center gap-3 rounded px-3 py-2 text-left text-sm ${active ? 'bg-cyan-950 text-cyan-200' : 'text-zinc-400 hover:bg-zinc-900 hover:text-zinc-100'}`}
-              onClick={() => onNavigate(item.id)}
+            <NavLink
+              key={item.path}
+              to={item.path}
+              onClick={onCloseMobile}
+              className={({ isActive }) =>
+                `flex items-center gap-3 rounded px-3 py-2.5 text-sm transition ${isActive ? 'bg-cyan-500/12 text-cyan-100 ring-1 ring-cyan-500/20' : 'text-zinc-400 hover:bg-white/5 hover:text-zinc-100'}`
+              }
               title={collapsed ? item.label : undefined}
             >
               <Icon className="h-4 w-4 shrink-0" />
-              {!collapsed ? <span>{item.label}</span> : null}
-            </button>
+              {!collapsed ? <span className="truncate">{item.label}</span> : null}
+            </NavLink>
           )
         })}
       </nav>
     </aside>
   )
+  return (
+    <>
+      <div className="hidden md:block">{sidebar}</div>
+      {mobileOpen ? (
+        <div className="fixed inset-0 z-50 bg-black/60 md:hidden" onClick={onCloseMobile}>
+          <div className="h-full" onClick={(event) => event.stopPropagation()}>
+            {sidebar}
+          </div>
+        </div>
+      ) : null}
+    </>
+  )
 }
 
 function TopBar({
-  query,
-  setQuery,
-  dateRange,
-  setDateRange,
-  savedFilter,
-  setSavedFilter,
+  backendStatus,
   socketStatus,
-  events,
+  responseMode,
+  modelVersion,
+  onRefresh,
+  onMenu,
 }: {
-  query: string
-  setQuery: (value: string) => void
-  dateRange: string
-  setDateRange: (value: string) => void
-  savedFilter: string
-  setSavedFilter: (value: string) => void
+  backendStatus: string
   socketStatus: string
-  events: WebSocketEvent[]
+  responseMode: string
+  modelVersion: string
+  onRefresh: () => void
+  onMenu: () => void
 }) {
+  const [now, setNow] = useState(new Date())
+  useEffect(() => {
+    const interval = window.setInterval(() => setNow(new Date()), 1000)
+    return () => window.clearInterval(interval)
+  }, [])
   return (
-    <header className="sticky top-0 z-30 border-b border-zinc-800 bg-zinc-950/95 px-4 py-3 backdrop-blur md:px-6">
+    <header className="sticky top-0 z-30 border-b border-white/10 bg-[#0a0f16]/95 px-4 py-3 backdrop-blur md:px-6">
       <div className="flex flex-wrap items-center gap-3">
-        <button className="rounded p-2 text-zinc-400 hover:bg-zinc-900 md:hidden" aria-label="Open navigation">
+        <button className="rounded p-2 text-zinc-400 hover:bg-white/5 md:hidden" onClick={onMenu} aria-label="Open navigation">
           <Menu className="h-5 w-5" />
         </button>
-        <div className="relative min-w-56 flex-1">
-          <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-zinc-500" />
-          <input
-            className="h-9 w-full rounded border border-zinc-800 bg-zinc-900 pl-9 pr-3 text-sm outline-none focus:border-cyan-700"
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-            placeholder="Search sessions, paths, sources, alerts"
-            aria-label="Global search"
-          />
+        <div className="mr-auto min-w-0">
+          <div className="text-sm font-semibold text-zinc-100">Security Operations Console</div>
+          <div className="text-xs text-zinc-500">{now.toLocaleString()}</div>
         </div>
-        <select className="h-9 rounded border border-zinc-800 bg-zinc-900 px-3 text-sm" value={dateRange} onChange={(event) => setDateRange(event.target.value)} aria-label="Date range">
-          <option value="1h">Last hour</option>
-          <option value="24h">Last 24 hours</option>
-          <option value="7d">Last 7 days</option>
-          <option value="30d">Last 30 days</option>
-        </select>
-        <select className="h-9 rounded border border-zinc-800 bg-zinc-900 px-3 text-sm" value={savedFilter} onChange={(event) => setSavedFilter(event.target.value)} aria-label="Saved filter">
-          <option>All</option>
-          <option>High risk</option>
-          <option>Open alerts</option>
-          <option>Blocked</option>
-        </select>
-        <ConnectionIndicator status={socketStatus} />
-        <NotificationCenter events={events} />
+        <StatusPill icon={<Server className="h-3 w-3" />} label="Backend" value={backendStatus} good={backendStatus === 'healthy'} />
+        <StatusPill icon={socketStatus === 'connected' ? <Wifi className="h-3 w-3" /> : <WifiOff className="h-3 w-3" />} label="Socket" value={socketStatus} good={socketStatus === 'connected'} />
+        <StatusPill icon={<Lock className="h-3 w-3" />} label="Mode" value={responseMode} good={responseMode === 'monitor_only'} />
+        <StatusPill icon={<Brain className="h-3 w-3" />} label="Model" value={modelVersion} good={modelVersion !== 'none'} />
+        <button className="btn" onClick={onRefresh}>
+          <RefreshCcw className="h-4 w-4" />
+          Refresh
+        </button>
       </div>
     </header>
   )
 }
 
-function ConnectionIndicator({ status }: { status: string }) {
-  const connected = status === 'connected'
+function StatusPill({ icon, label, value, good }: { icon: ReactNode; label: string; value: string; good: boolean }) {
   return (
-    <Badge tone={connected ? 'good' : status === 'connecting' ? 'warn' : 'bad'}>
-      {connected ? <Wifi className="h-3 w-3" /> : <WifiOff className="h-3 w-3" />}
-      {status}
-    </Badge>
-  )
-}
-
-function NotificationCenter({ events }: { events: WebSocketEvent[] }) {
-  const [open, setOpen] = useState(false)
-  const [readAt, setReadAt] = useState<string | null>(null)
-  const unread = readAt ? events.filter((event) => event.timestamp > readAt) : events
-  return (
-    <div className="relative">
-      <button className="relative rounded border border-zinc-800 bg-zinc-900 p-2 text-zinc-300 hover:bg-zinc-800" onClick={() => setOpen((value) => !value)} aria-label="Notifications">
-        <Bell className="h-4 w-4" />
-        {unread.length ? <span className="absolute -right-1 -top-1 h-4 min-w-4 rounded-full bg-red-600 px-1 text-[10px] text-white">{unread.length}</span> : null}
-      </button>
-      {open ? (
-        <div className="absolute right-0 mt-2 w-80 border border-zinc-800 bg-zinc-950 p-3 shadow-xl">
-          <div className="mb-2 flex items-center justify-between">
-            <p className="text-sm font-semibold">Notifications</p>
-            <button className="btn" onClick={() => setReadAt(new Date().toISOString())}>Mark read</button>
-          </div>
-          {events.length === 0 ? <EmptyState title="No events received" /> : null}
-          <div className="max-h-96 space-y-2 overflow-y-auto">
-            {events.slice(0, 10).map((event, index) => (
-              <div key={`${event.timestamp}-${index}`} className="border border-zinc-800 bg-zinc-900 p-2 text-xs">
-                <div className="flex items-center justify-between">
-                  <Badge tone="info">{event.type}</Badge>
-                  <span className="text-zinc-500">{formatTime(event.timestamp)}</span>
-                </div>
-                <pre className="mt-2 overflow-hidden text-zinc-400">{JSON.stringify(event.data, null, 2).slice(0, 160)}</pre>
-              </div>
-            ))}
-          </div>
-        </div>
-      ) : null}
+    <div className="inline-flex h-9 items-center gap-2 rounded border border-white/10 bg-white/[0.03] px-3 text-xs">
+      <span className={good ? 'text-emerald-300' : 'text-amber-300'}>{icon}</span>
+      <span className="text-zinc-500">{label}</span>
+      <span className="max-w-32 truncate text-zinc-200">{value}</span>
     </div>
   )
 }
 
-function DemoNotice() {
-  const demo = useQuery({ queryKey: ['requests', 'demo-banner'], queryFn: () => api.requests({ limit: 1, origin: 'demo_seed' }), refetchInterval: 30000 })
-  if (!demo.data?.total) return null
-  return (
-    <div className="mb-4 border border-amber-900 bg-amber-950/30 px-3 py-2 text-sm text-amber-200">
-      Demo seed data is present and clearly marked. Live proxy records are labeled separately.
-    </div>
-  )
-}
-
-function Overview({ query }: { query: string }) {
-  const data = useDashboardData()
-  const requests = filterRows(data.requests.data?.items ?? [], query, ['id', 'path', 'session_id', 'source_ip_fingerprint'])
-  const alerts = filterRows(data.alerts.data?.items ?? [], query, ['alert_type', 'summary', 'severity', 'status'])
-  const chains = data.chains.data?.items ?? []
-  const actions = data.actions.data?.items ?? []
-  const activeModel = data.models.data?.items[0]
-  const meanRisk = requests.length ? requests.reduce((sum, row) => sum + row.risk_score, 0) / requests.length : 0
-
-  if (data.summary.isLoading) return <LoadingSkeleton rows={8} />
-  if (data.summary.error) return <ErrorState error={data.summary.error} />
-
-  return (
-    <div className="space-y-4">
-      <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
-        <Metric label="Requests" value={data.summary.data?.requests ?? 0} icon={Activity} />
-        <Metric label="Open alerts" value={data.summary.data?.alerts_open ?? 0} icon={ShieldAlert} tone="warn" />
-        <Metric label="Active chains" value={data.summary.data?.attack_chains_active ?? 0} icon={GitBranch} tone="info" />
-        <Metric label="Blocked entities" value={data.summary.data?.blocked_entities ?? 0} icon={Lock} tone="bad" />
-        <Metric label="High-risk sessions" value={data.summary.data?.high_risk_sessions ?? 0} icon={Users} tone="warn" />
-        <Metric label="Mean risk" value={Math.round(meanRisk)} icon={Gauge} tone={meanRisk >= 70 ? 'bad' : 'good'} />
-        <Metric label="Active model" value={activeModel?.model_name ?? 'None'} icon={Brain} tone="info" />
-        <Metric label="Service health" value={data.ready.data?.ready ? 'Ready' : 'Check'} icon={Server} tone={data.ready.data?.ready ? 'good' : 'warn'} />
-      </div>
-      <div className="grid gap-4 xl:grid-cols-2">
-        <ChartPanel title="Attacks over time">
-          <LineChartView data={timeSeries(alerts)} />
-        </ChartPanel>
-        <ChartPanel title="Alerts by severity">
-          <PieChartView data={groupCount(alerts, 'severity')} />
-        </ChartPanel>
-        <ChartPanel title="Categories">
-          <BarChartView data={groupCount(alerts, 'alert_type')} />
-        </ChartPanel>
-        <ChartPanel title="Top endpoints">
-          <BarChartView data={topCount(requests.map((row) => row.path))} />
-        </ChartPanel>
-      </div>
-      <div className="grid gap-4 xl:grid-cols-2">
-        <Section title="Recent alerts">
-          <AlertTable rows={alerts.slice(0, 8)} />
-        </Section>
-        <Section title="Response actions">
-          <ActionTable rows={actions.slice(0, 8)} />
-        </Section>
-      </div>
-      <Section title="Top sources">
-        <BarChartView data={topCount(requests.map((row) => row.source_ip_fingerprint.slice(0, 12)))} />
-      </Section>
-      <Section title="Active chains">
-        <ChainTable rows={chains.slice(0, 8)} />
-      </Section>
-    </div>
-  )
-}
-
-function Metric({ label, value, icon: Icon, tone = 'neutral' }: { label: string; value: string | number; icon: typeof Activity; tone?: 'neutral' | 'good' | 'warn' | 'bad' | 'info' }) {
-  return (
-    <div className="border border-zinc-800 bg-zinc-950 p-4">
-      <div className="flex items-center justify-between">
-        <span className="text-sm text-zinc-500">{label}</span>
-        <Badge tone={tone}>
-          <Icon className="h-3 w-3" />
-        </Badge>
-      </div>
-      <div className="mt-3 truncate text-2xl font-semibold text-zinc-100">{value}</div>
-    </div>
-  )
-}
-
-function LiveTraffic({ query, paused, setPaused, events }: { query: string; paused: boolean; setPaused: (value: boolean) => void; events: WebSocketEvent[] }) {
+function LiveMonitorPage({ paused, setPaused, events }: { paused: boolean; setPaused: (value: boolean) => void; events: WebSocketEvent[] }) {
+  const [filters, setFilters] = useState<LiveFilters>(() => defaultLiveFilters())
   const [selected, setSelected] = useState<TrafficRequest | null>(null)
-  const requests = useQuery({ queryKey: ['requests', query], queryFn: () => api.requests({ limit: 100, sort: '-timestamp' }), refetchInterval: paused ? false : 10000 })
-  const rows = filterRows(requests.data?.items ?? [], query, ['id', 'path', 'session_id', 'source_ip_fingerprint'])
-  const columns: Column<TrafficRequest>[] = [
-    { key: 'id', header: 'Request ID', render: (row) => short(row.id) },
-    { key: 'time', header: 'Time', render: (row) => formatTime(row.timestamp) },
-    { key: 'method', header: 'Method', render: (row) => <MethodBadge method={row.method} /> },
-    { key: 'path', header: 'Path', render: (row) => row.path },
-    { key: 'status', header: 'Status', render: (row) => <StatusBadge status={trafficStatus(row)} /> },
-    { key: 'duration', header: 'Duration', render: (row) => `${Number(row.metadata?.processing_duration_ms ?? 0).toFixed(1)} ms` },
-    { key: 'size', header: 'Size', render: (row) => `${row.metadata?.body_size ?? 0}` },
-    { key: 'session', header: 'Session', render: (row) => short(row.session_id) },
-    { key: 'source', header: 'Source', render: (row) => short(row.source_ip_fingerprint) },
-    { key: 'risk', header: 'Request risk', render: (row) => <RequestRiskCell row={row} /> },
-    { key: 'decision', header: 'Decision', render: (row) => <Badge tone={(row.decision ?? (row.is_blocked ? 'blocked' : 'allowed')) === 'blocked' ? 'bad' : 'good'}>{row.decision ?? (row.is_blocked ? 'blocked' : 'allowed')}</Badge> },
-  ]
+  const query = useMemo(() => liveQuery(filters), [filters])
+  const requests = useQuery({ queryKey: ['requests', 'live', query], queryFn: () => api.requests(query), refetchInterval: paused ? false : 8000 })
+  const rows = applyTrafficFilters(requests.data?.items ?? [], filters, true)
   return (
-    <PageFrame title="Live Traffic" action={<button className="btn" onClick={() => setPaused(!paused)}>{paused ? <Play className="h-4 w-4" /> : <Pause className="h-4 w-4" />}{paused ? 'Resume' : 'Pause'}</button>}>
-      <FilterBar />
+    <PageFrame
+      title="Live Monitor"
+      subtitle="Current-day traffic only. Older records move to History."
+      action={<button className="btn" onClick={() => setPaused(!paused)}>{paused ? <Play className="h-4 w-4" /> : <Pause className="h-4 w-4" />}{paused ? 'Resume' : 'Pause'}</button>}
+    >
+      <KpiStrip rows={rows} />
+      <QuickChips
+        value={filters.quick}
+        options={['All', 'High risk', 'Blocked', 'Attacks', 'Login failures', 'Admin probing']}
+        onChange={(quick) => setFilters((current) => ({ ...current, quick }))}
+      />
+      <TrafficFilterPanel filters={filters} onChange={setFilters} todayOnly />
       <RealtimeStrip events={events} />
-      {requests.isLoading ? <LoadingSkeleton rows={8} /> : null}
-      {requests.error ? <ErrorState error={requests.error} /> : null}
-      {!requests.isLoading && !requests.error ? <DataTable rows={rows} columns={columns} onRowClick={setSelected} empty="No traffic records" /> : null}
+      <QueryState query={requests} />
+      {!requests.isLoading && !requests.error ? <TrafficTable rows={rows} onSelect={setSelected} /> : null}
       {selected ? <RequestDetailsDrawer data={selected} onClose={() => setSelected(null)} /> : null}
     </PageFrame>
   )
+}
+
+function HistoryPage() {
+  const [filters, setFilters] = useState<HistoryFilters>(() => defaultHistoryFilters())
+  const [selected, setSelected] = useState<TrafficRequest | null>(null)
+  const query = useMemo(() => historyQuery(filters), [filters])
+  const requests = useQuery({ queryKey: ['requests', 'history', query], queryFn: () => api.requests(query) })
+  const rows = applyTrafficFilters(requests.data?.items ?? [], filters, false)
+  return (
+    <PageFrame
+      title="History"
+      subtitle="Historical requests with focused filters and pagination."
+      action={<button className="btn" disabled title="Export requires a backend export endpoint"><Download className="h-4 w-4" />Export</button>}
+    >
+      <TrafficFilterPanel filters={filters} onChange={setFilters} todayOnly={false} />
+      <PaginationControls filters={filters} onChange={setFilters} total={requests.data?.total ?? 0} />
+      <QueryState query={requests} />
+      {!requests.isLoading && !requests.error ? <TrafficTable rows={rows} onSelect={setSelected} /> : null}
+      {selected ? <RequestDetailsDrawer data={selected} onClose={() => setSelected(null)} /> : null}
+    </PageFrame>
+  )
+}
+
+function AlertsPage() {
+  const [filters, setFilters] = useState(defaultAlertFilters)
+  const [selected, setSelected] = useState<Alert | null>(null)
+  const client = useQueryClient()
+  const query = useMemo(() => ({ limit: 100, sort: '-timestamp', status: filters.status, severity: filters.severity }), [filters])
+  const alerts = useQuery({ queryKey: ['alerts', query], queryFn: () => api.alerts(query), refetchInterval: 15000 })
+  const action = useMutation({
+    mutationFn: ({ id, name }: { id: string; name: string }) => api.alertAction(id, name, { notes: `Updated from SOC dashboard at ${new Date().toISOString()}` }),
+    onSuccess: () => void client.invalidateQueries({ queryKey: ['alerts'] }),
+  })
+  const rows = applyAlertFilters(alerts.data?.items ?? [], filters)
+  return (
+    <PageFrame title="Alerts" subtitle="Security alerts only, separate from raw traffic.">
+      <AlertFilterPanel filters={filters} onChange={setFilters} />
+      <QueryState query={alerts} />
+      {!alerts.isLoading && !alerts.error ? <AlertTable rows={rows} onSelect={setSelected} onAction={(id, name) => action.mutate({ id, name })} busy={action.isPending} /> : null}
+      {selected ? (
+        <Drawer title="Alert details" onClose={() => setSelected(null)}>
+          <DetailGrid
+            data={{
+              Severity: selected.severity,
+              Status: selected.status,
+              Category: selected.alert_type,
+              'Risk score': selected.risk_score,
+              Time: formatTime(selected.timestamp),
+            }}
+          />
+          <Section title="Safe alert context">
+            <DetailObject data={selected} />
+          </Section>
+        </Drawer>
+      ) : null}
+    </PageFrame>
+  )
+}
+
+function AttackChainsPage() {
+  const [filters, setFilters] = useState(defaultChainFilters)
+  const [selected, setSelected] = useState<AttackChain | null>(null)
+  const listQuery = useMemo(() => ({ limit: 50, sort: '-last_seen', status: filters.status }), [filters.status])
+  const chains = useQuery({ queryKey: ['chains', listQuery], queryFn: () => api.chains(listQuery), refetchInterval: 15000 })
+  const detail = useQuery({ queryKey: ['chains', selected?.id], queryFn: () => api.chain(selected?.id ?? ''), enabled: Boolean(selected?.id) })
+  const rows = applyChainFilters(chains.data?.items ?? [], filters)
+  return (
+    <PageFrame title="Attack Chains" subtitle="Correlated activity timelines for presentation and investigation.">
+      <ChainFilterPanel filters={filters} onChange={setFilters} />
+      <QueryState query={chains} />
+      {!chains.isLoading && !chains.error ? (
+        rows.length ? <div className="grid gap-3 xl:grid-cols-2">{rows.map((chain) => <ChainCard key={chain.id} chain={chain} onSelect={setSelected} />)}</div> : <EmptyState title="No attack chains" detail="No correlated chains matched the current filters." />
+      ) : null}
+      {selected ? (
+        <Drawer title="Attack chain timeline" onClose={() => setSelected(null)}>
+          {detail.isLoading ? <LoadingSkeleton /> : <ChainDetail chain={detail.data ?? selected} />}
+        </Drawer>
+      ) : null}
+    </PageFrame>
+  )
+}
+
+function ModelsPage() {
+  const [selected, setSelected] = useState<ModelArtifact | null>(null)
+  const models = useQuery({ queryKey: ['models'], queryFn: () => api.models({ limit: 100 }), refetchInterval: 30000 })
+  const runs = useQuery({ queryKey: ['training-runs'], queryFn: () => api.trainingRuns({ limit: 20 }) })
+  const metrics = useQuery({ queryKey: ['model-metrics', selected?.id], queryFn: () => api.modelMetrics(selected?.id ?? ''), enabled: Boolean(selected?.id) })
+  const active = models.data?.items.find((model) => model.is_active)
+  const activeMetrics = useModelMetricMap(active)
+  const rows = models.data?.items ?? []
+  return (
+    <PageFrame title="Models" subtitle="Real model registry and quality signals.">
+      <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
+        <Metric label="Active model" value={active?.model_name ?? 'Unavailable'} icon={Brain} tone={active ? 'good' : 'warn'} />
+        <Metric label="Version" value={active?.version ?? 'none'} icon={GitBranch} tone="info" />
+        <Metric label="Macro F1" value={formatMetric(activeMetrics.macro_f1)} icon={Activity} />
+        <Metric label="Attack recall" value={formatMetric(activeMetrics.attack_recall ?? activeMetrics.recall)} icon={ShieldAlert} />
+      </div>
+      <div className="my-4 rounded border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-sm text-amber-100">
+        Anomaly model unavailable because no artifact passed the quality gate.
+      </div>
+      <QueryState query={models} />
+      {!models.isLoading && !models.error ? <ModelTable rows={rows} onSelect={setSelected} /> : null}
+      <Section title="Training history">
+        <DataTable
+          rows={runs.data?.items ?? []}
+          columns={[
+            { key: 'run', header: 'Run', render: (row) => row.run_name },
+            { key: 'status', header: 'Status', render: (row) => <Badge tone={row.status === 'completed' ? 'good' : 'warn'}>{row.status}</Badge> },
+            { key: 'dataset', header: 'Dataset', render: (row) => row.dataset_size },
+            { key: 'created', header: 'Created', render: (row) => formatTime(row.created_at) },
+          ]}
+          empty="No training runs"
+        />
+      </Section>
+      {selected ? (
+        <Drawer title="Model metrics" onClose={() => setSelected(null)}>
+          <DetailObject data={selected} />
+          <Section title="Recorded metrics">{metrics.isLoading ? <LoadingSkeleton /> : <MetricTable rows={metrics.data?.items ?? []} />}</Section>
+        </Drawer>
+      ) : null}
+    </PageFrame>
+  )
+}
+
+function ResponseAuditPage() {
+  const [tab, setTab] = useState<'actions' | 'blocks' | 'audit'>('actions')
+  const [filters, setFilters] = useState(defaultResponseFilters)
+  const actions = useQuery({ queryKey: ['response-actions'], queryFn: () => api.responseActions({ limit: 100 }), refetchInterval: 15000 })
+  const blocks = useQuery({ queryKey: ['blocked-entities'], queryFn: () => api.blocks({ limit: 100 }), refetchInterval: 15000 })
+  const audits = useQuery({ queryKey: ['audits'], queryFn: () => api.auditLogs({ limit: 100 }), refetchInterval: 15000 })
+  return (
+    <PageFrame title="Response & Audit" subtitle="Operational actions, blocks, and audit trail in one compact workspace.">
+      <ResponseFilterPanel filters={filters} onChange={setFilters} />
+      <Tabs value={tab} onChange={setTab} items={[['actions', 'Response Actions'], ['blocks', 'Blocked Entities'], ['audit', 'Audit Logs']]} />
+      {tab === 'actions' ? <ActionTable rows={applyActionFilters(actions.data?.items ?? [], filters)} query={actions} /> : null}
+      {tab === 'blocks' ? <BlockedTable rows={applyBlockFilters(blocks.data?.items ?? [], filters)} query={blocks} /> : null}
+      {tab === 'audit' ? <AuditTable rows={applyAuditFilters(audits.data?.items ?? [], filters)} query={audits} /> : null}
+    </PageFrame>
+  )
+}
+
+function AnalyticsPage() {
+  const requests = useQuery({ queryKey: ['analytics', 'requests'], queryFn: () => api.requests({ limit: 500, sort: '-timestamp' }), refetchInterval: 30000 })
+  const alerts = useQuery({ queryKey: ['analytics', 'alerts'], queryFn: () => api.alerts({ limit: 500, sort: '-timestamp' }), refetchInterval: 30000 })
+  const rows = requests.data?.items ?? []
+  const alertRows = alerts.data?.items ?? []
+  return (
+    <PageFrame title="Analytics" subtitle="Charts and comparison tables only.">
+      <QueryState query={requests} />
+      {!requests.isLoading && !requests.error ? (
+        <>
+          <div className="grid gap-4 xl:grid-cols-2">
+            <ChartPanel title="Risk trend"><LineChartView data={riskTrend(rows)} /></ChartPanel>
+            <ChartPanel title="Attack category distribution"><PieChartView data={groupCount(alertRows, 'alert_type')} /></ChartPanel>
+            <ChartPanel title="Top risky endpoints"><BarChartView data={topRiskyEndpoints(rows)} /></ChartPanel>
+            <ChartPanel title="Normal vs suspicious traffic"><BarChartView data={normalVsSuspicious(rows)} /></ChartPanel>
+            <ChartPanel title="Model vs rule detection"><BarChartView data={modelVsRule(rows)} /></ChartPanel>
+            <ChartPanel title="Decision mix"><PieChartView data={groupCount(rows, 'decision')} /></ChartPanel>
+          </div>
+          <Section title="Request risk vs session risk">
+            <DataTable
+              rows={rows.slice(0, 40)}
+              columns={[
+                { key: 'time', header: 'Time', render: (row) => formatTime(row.timestamp) },
+                { key: 'path', header: 'Path', render: (row) => row.path },
+                { key: 'request', header: 'Request risk', render: (row) => <RequestRiskCell row={row} /> },
+                { key: 'session', header: 'Session risk', render: (row) => <RiskBadge value={Number(row.session_risk_score ?? 0)} /> },
+                { key: 'source', header: 'Source risk', render: (row) => <RiskBadge value={Number(row.entity_risk_score ?? 0)} /> },
+              ]}
+              empty="No comparison data"
+            />
+          </Section>
+        </>
+      ) : null}
+    </PageFrame>
+  )
+}
+
+function SettingsPage() {
+  const client = useQueryClient()
+  const [drafts, setDrafts] = useState<Record<string, string>>({})
+  const [message, setMessage] = useState<string | null>(null)
+  const settings = useQuery({ queryKey: ['settings'], queryFn: api.settings })
+  const saveOne = useMutation({
+    mutationFn: ({ key, value }: { key: string; value: string }) => api.updateSetting(key, value),
+    onSuccess: () => {
+      setMessage('Settings saved')
+      void client.invalidateQueries({ queryKey: ['settings'] })
+    },
+    onError: (error) => setMessage(error instanceof Error ? error.message : 'Settings save failed'),
+  })
+  const saveMany = useMutation({
+    mutationFn: async (values: Record<string, string>) => {
+      for (const [key, value] of Object.entries(values)) await api.updateSetting(key, value)
+    },
+    onSuccess: () => {
+      setDrafts({})
+      setMessage('Demo mode applied')
+      void client.invalidateQueries({ queryKey: ['settings'] })
+    },
+    onError: (error) => setMessage(error instanceof Error ? error.message : 'Demo mode update failed'),
+  })
+  const resetRecommended = { response_mode: 'monitor_only', block_enabled: 'false', block_threshold: '80', temporary_block_minutes: '5', ml_enabled: 'true' }
+  const strictDemo = { response_mode: 'strict', block_enabled: 'true', block_threshold: '60', temporary_block_minutes: '5' }
+  const monitorDemo = { response_mode: 'monitor_only', block_enabled: 'false', block_threshold: '80' }
+  const visible = safeSettings(settings.data?.items ?? [])
+  return (
+    <PageFrame
+      title="Settings"
+      subtitle="Safe demo configuration only. Secrets and internal tokens are hidden."
+      action={
+        <div className="flex flex-wrap gap-2">
+          <button className="btn" onClick={() => saveMany.mutate(resetRecommended)} disabled={saveMany.isPending}>Reset demo defaults</button>
+          <button className="btn" onClick={() => saveMany.mutate(strictDemo)} disabled={saveMany.isPending}>Apply Strict Demo Mode</button>
+          <button className="btn" onClick={() => saveMany.mutate(monitorDemo)} disabled={saveMany.isPending}>Apply Monitor Demo Mode</button>
+        </div>
+      }
+    >
+      {message ? <div className="mb-3 rounded border border-cyan-500/30 bg-cyan-500/10 px-3 py-2 text-sm text-cyan-100">{message}</div> : null}
+      <QueryState query={settings} />
+      {!settings.isLoading && !settings.error ? (
+        <div className="grid gap-4 xl:grid-cols-3">
+          <SettingsGroup title="Detection and risk" keys={['ml_enabled', 'rule_weight', 'behavior_weight', 'ml_weight', 'normal_request_risk_cap', 'ml_attack_probability_threshold']} rows={visible} drafts={drafts} setDrafts={setDrafts} onSave={(key, value) => saveOne.mutate({ key, value })} busy={saveOne.isPending} />
+          <SettingsGroup title="Response policy" keys={['response_mode', 'block_enabled', 'block_threshold', 'temporary_block_minutes', 'critical_override']} rows={visible} drafts={drafts} setDrafts={setDrafts} onSave={(key, value) => saveOne.mutate({ key, value })} busy={saveOne.isPending} />
+          <SettingsGroup title="Dashboard" keys={['dashboard_refresh_seconds', 'dashboard_page_size', 'dashboard_show_low_risk', 'dashboard_theme']} rows={visible} drafts={drafts} setDrafts={setDrafts} onSave={(key, value) => saveOne.mutate({ key, value })} busy={saveOne.isPending} />
+        </div>
+      ) : null}
+    </PageFrame>
+  )
+}
+
+type LiveFilters = {
+  quick: string
+  search: string
+  method: string
+  status: string
+  decision: string
+  severity: string
+  category: string
+  source: string
+  startTime: string
+  endTime: string
+  pageSize: number
+}
+
+type HistoryFilters = LiveFilters & { fromDate: string; toDate: string; offset: number }
+type AlertFilters = { status: string; severity: string; category: string; source: string; search: string; fromDate: string; toDate: string }
+type ChainFilters = { status: string; severity: string; source: string; fromDate: string; toDate: string }
+type ResponseFilters = { actionType: string; status: string; entity: string; search: string; fromDate: string; toDate: string }
+
+function defaultLiveFilters(): LiveFilters {
+  return { quick: 'All', search: '', method: '', status: '', decision: '', severity: '', category: '', source: '', startTime: '00:00', endTime: '23:59', pageSize: 100 }
+}
+
+function defaultHistoryFilters(): HistoryFilters {
+  const yesterday = new Date()
+  yesterday.setDate(yesterday.getDate() - 1)
+  return { ...defaultLiveFilters(), fromDate: '', toDate: ymd(yesterday), offset: 0 }
+}
+
+function defaultAlertFilters(): AlertFilters {
+  return { status: '', severity: '', category: '', source: '', search: '', fromDate: '', toDate: '' }
+}
+
+function defaultChainFilters(): ChainFilters {
+  return { status: '', severity: '', source: '', fromDate: '', toDate: '' }
+}
+
+function defaultResponseFilters(): ResponseFilters {
+  return { actionType: '', status: '', entity: '', search: '', fromDate: '', toDate: '' }
+}
+
+function liveQuery(filters: LiveFilters) {
+  const today = ymd(new Date())
+  return {
+    limit: filters.pageSize,
+    sort: '-timestamp',
+    date_from: today,
+    date_to: today,
+    method: filters.method,
+    decision: filters.decision,
+    category: filters.category,
+    min_risk: filters.severity === 'critical' ? 80 : filters.severity === 'high' ? 60 : filters.severity === 'medium' ? 30 : undefined,
+    source: filters.source,
+    path_search: filters.search,
+  }
+}
+
+function historyQuery(filters: HistoryFilters) {
+  return {
+    limit: filters.pageSize,
+    offset: filters.offset,
+    sort: '-timestamp',
+    date_from: filters.fromDate,
+    date_to: filters.toDate,
+    method: filters.method,
+    decision: filters.decision,
+    category: filters.category,
+    source: filters.source,
+    path_search: filters.search,
+  }
+}
+
+function TrafficFilterPanel<T extends LiveFilters | HistoryFilters>({ filters, onChange, todayOnly }: { filters: T; onChange: (value: T) => void; todayOnly: boolean }) {
+  return (
+    <div className="mb-4 rounded border border-white/10 bg-white/[0.025] p-3">
+      <div className="mb-3 flex items-center gap-2 text-xs font-medium uppercase text-zinc-500"><Filter className="h-3 w-3" />Filters</div>
+      <div className="grid gap-2 md:grid-cols-2 xl:grid-cols-5">
+        {!todayOnly ? <Input label="From date" type="date" value={(filters as HistoryFilters).fromDate} onChange={(fromDate) => onChange({ ...filters, fromDate } as T)} /> : null}
+        {!todayOnly ? <Input label="To date" type="date" value={(filters as HistoryFilters).toDate} onChange={(toDate) => onChange({ ...filters, toDate } as T)} /> : null}
+        {todayOnly ? <Input label="Start time" type="time" value={filters.startTime} onChange={(startTime) => onChange({ ...filters, startTime })} /> : null}
+        {todayOnly ? <Input label="End time" type="time" value={filters.endTime} onChange={(endTime) => onChange({ ...filters, endTime })} /> : null}
+        <Input label="Path/query" value={filters.search} onChange={(search) => onChange({ ...filters, search })} placeholder="/login, admin, q=" />
+        <Select label="Method" value={filters.method} onChange={(method) => onChange({ ...filters, method })} options={['', 'GET', 'POST', 'PUT', 'DELETE', 'PATCH']} />
+        <Input label="Status code" value={filters.status} onChange={(status) => onChange({ ...filters, status })} placeholder="200, 403, 5" />
+        <Select label="Decision" value={filters.decision} onChange={(decision) => onChange({ ...filters, decision })} options={['', 'allowed', 'blocked']} />
+        <Select label="Severity" value={filters.severity} onChange={(severity) => onChange({ ...filters, severity })} options={['', ...severities]} />
+        <Select label="Category" value={filters.category} onChange={(category) => onChange({ ...filters, category })} options={['', ...categories]} />
+        <Input label="Source/session" value={filters.source} onChange={(source) => onChange({ ...filters, source })} placeholder="fingerprint" />
+        <Select label="Page size" value={String(filters.pageSize)} onChange={(pageSize) => onChange({ ...filters, pageSize: Number(pageSize) })} options={['25', '50', '100', '250']} />
+      </div>
+    </div>
+  )
+}
+
+function AlertFilterPanel({ filters, onChange }: { filters: AlertFilters; onChange: (value: AlertFilters) => void }) {
+  return (
+    <div className="mb-4 grid gap-2 rounded border border-white/10 bg-white/[0.025] p-3 md:grid-cols-2 xl:grid-cols-6">
+      <Select label="Status" value={filters.status} onChange={(status) => onChange({ ...filters, status })} options={['', 'open', 'investigating', 'resolved']} />
+      <Select label="Severity" value={filters.severity} onChange={(severity) => onChange({ ...filters, severity })} options={['', ...severities]} />
+      <Select label="Category" value={filters.category} onChange={(category) => onChange({ ...filters, category })} options={['', ...categories]} />
+      <Input label="From" type="date" value={filters.fromDate} onChange={(fromDate) => onChange({ ...filters, fromDate })} />
+      <Input label="To" type="date" value={filters.toDate} onChange={(toDate) => onChange({ ...filters, toDate })} />
+      <Input label="Search/source" value={filters.search} onChange={(search) => onChange({ ...filters, search })} />
+    </div>
+  )
+}
+
+function ChainFilterPanel({ filters, onChange }: { filters: ChainFilters; onChange: (value: ChainFilters) => void }) {
+  return (
+    <div className="mb-4 grid gap-2 rounded border border-white/10 bg-white/[0.025] p-3 md:grid-cols-2 xl:grid-cols-5">
+      <Select label="Status" value={filters.status} onChange={(status) => onChange({ ...filters, status })} options={['', 'active', 'investigating', 'closed']} />
+      <Select label="Severity" value={filters.severity} onChange={(severity) => onChange({ ...filters, severity })} options={['', ...severities]} />
+      <Input label="From" type="date" value={filters.fromDate} onChange={(fromDate) => onChange({ ...filters, fromDate })} />
+      <Input label="To" type="date" value={filters.toDate} onChange={(toDate) => onChange({ ...filters, toDate })} />
+      <Input label="Source/session" value={filters.source} onChange={(source) => onChange({ ...filters, source })} />
+    </div>
+  )
+}
+
+function ResponseFilterPanel({ filters, onChange }: { filters: ResponseFilters; onChange: (value: ResponseFilters) => void }) {
+  return (
+    <div className="mb-4 grid gap-2 rounded border border-white/10 bg-white/[0.025] p-3 md:grid-cols-2 xl:grid-cols-6">
+      <Input label="From" type="date" value={filters.fromDate} onChange={(fromDate) => onChange({ ...filters, fromDate })} />
+      <Input label="To" type="date" value={filters.toDate} onChange={(toDate) => onChange({ ...filters, toDate })} />
+      <Input label="Action type" value={filters.actionType} onChange={(actionType) => onChange({ ...filters, actionType })} />
+      <Input label="Status" value={filters.status} onChange={(status) => onChange({ ...filters, status })} />
+      <Input label="Entity/source" value={filters.entity} onChange={(entity) => onChange({ ...filters, entity })} />
+      <Input label="Search" value={filters.search} onChange={(search) => onChange({ ...filters, search })} />
+    </div>
+  )
+}
+
+function QuickChips({ value, options, onChange }: { value: string; options: string[]; onChange: (value: string) => void }) {
+  return (
+    <div className="mb-3 flex flex-wrap gap-2">
+      {options.map((option) => (
+        <button key={option} className={`rounded-full border px-3 py-1 text-xs ${value === option ? 'border-cyan-500/60 bg-cyan-500/15 text-cyan-100' : 'border-white/10 bg-white/[0.03] text-zinc-400 hover:text-zinc-100'}`} onClick={() => onChange(option)}>
+          {option}
+        </button>
+      ))}
+    </div>
+  )
+}
+
+function KpiStrip({ rows }: { rows: TrafficRequest[] }) {
+  const blocked = rows.filter((row) => decision(row) === 'blocked').length
+  const high = rows.filter((row) => risk(row) >= 60).length
+  const attacks = rows.filter((row) => category(row) !== 'normal').length
+  return (
+    <div className="mb-4 grid gap-3 md:grid-cols-2 xl:grid-cols-4">
+      <Metric label="Today requests" value={rows.length} icon={Activity} />
+      <Metric label="High risk" value={high} icon={AlertTriangle} tone={high ? 'warn' : 'good'} />
+      <Metric label="Blocked" value={blocked} icon={Lock} tone={blocked ? 'bad' : 'good'} />
+      <Metric label="Attacks" value={attacks} icon={ShieldAlert} tone={attacks ? 'bad' : 'good'} />
+    </div>
+  )
+}
+
+function TrafficTable({ rows, onSelect }: { rows: TrafficRequest[]; onSelect: (row: TrafficRequest) => void }) {
+  const columns: Column<TrafficRequest>[] = [
+    { key: 'time', header: 'Time', render: (row) => formatTime(row.timestamp) },
+    { key: 'method', header: 'Method', render: (row) => <MethodBadge method={row.method} /> },
+    { key: 'path', header: 'Path', render: (row) => row.path, className: 'min-w-56' },
+    { key: 'status', header: 'Status', render: (row) => <StatusBadge status={trafficStatus(row)} /> },
+    { key: 'risk', header: 'Request risk', render: (row) => <RequestRiskCell row={row} /> },
+    { key: 'category', header: 'Category', render: (row) => <Badge tone={category(row) === 'normal' ? 'neutral' : 'warn'}>{category(row)}</Badge> },
+    { key: 'decision', header: 'Decision', render: (row) => <Badge tone={decision(row) === 'blocked' ? 'bad' : 'good'}>{decision(row)}</Badge> },
+    { key: 'source', header: 'Source/session', render: (row) => `${short(row.source_ip_fingerprint)} / ${short(row.session_id)}` },
+    { key: 'model', header: 'Model prediction', render: (row) => modelPrediction(row) },
+    { key: 'action', header: 'Action', render: () => <span className="inline-flex items-center gap-1 text-cyan-300"><Eye className="h-3 w-3" />Details</span> },
+  ]
+  return <DataTable rows={rows} columns={columns} onRowClick={onSelect} empty="No traffic records matched these filters" />
 }
 
 function RequestRiskCell({ row }: { row: TrafficRequest }) {
@@ -420,501 +707,130 @@ function RequestDetailsDrawer({ data, onClose }: { data: TrafficRequest; onClose
   const ml = isRecord(metadata.ml_prediction) ? metadata.ml_prediction : null
   return (
     <Drawer title="Request details" onClose={onClose}>
-      <Section title="Risk overview">
-        <DetailObject data={{
-          'Request risk': data.request_risk_score,
-          'Session risk': data.session_risk_score,
-          'Source risk': data.entity_risk_score,
-        }} />
+      <DetailGrid
+        data={{
+          'Request risk': risk(data),
+          'Session risk': data.session_risk_score ?? 0,
+          'Source risk': data.entity_risk_score ?? 0,
+          Category: category(data),
+          Decision: decision(data),
+          Source: data.source_ip_fingerprint,
+          Session: data.session_id,
+        }}
+      />
+      <Section title="Detection evidence">
+        <DetailObject data={{ rule_detections: metadata.detection_categories ?? [], behavior_detections: metadata.behavior_detections ?? [], risk_components: metadata.risk_components ?? {} }} />
       </Section>
-      <Section title="Request risk explanation">
-        <DetailObject data={{
-          rule_detections: metadata.detection_categories ?? [],
-          behavior_detections: metadata.behavior_detections ?? [],
-          risk_components: metadata.risk_components ?? {},
-        }} />
+      <Section title="ML prediction">
+        <DetailObject data={ml ?? { available: false }} />
       </Section>
-      <Section title="ML inference">
-        {ml?.available === true ? (
-          <DetailObject data={{
-            predicted_class: ml.predicted_class,
-            attack_probability: ml.attack_probability,
-            anomaly_score: ml.anomaly_score,
-            model_version: ml.model_version,
-            inference_duration_ms: ml.inference_duration_ms,
-          }} />
-        ) : <div className="text-sm text-zinc-400">ML unavailable</div>}
+      <Section title="Redacted request metadata">
+        <DetailObject data={data} />
       </Section>
-      <Section title="Safe request telemetry"><DetailObject data={data} /></Section>
     </Drawer>
   )
 }
 
-function AlertsPage({ query }: { query: string }) {
-  const [selected, setSelected] = useState<Alert | null>(null)
-  const client = useQueryClient()
-  const alerts = useQuery({ queryKey: ['alerts', query], queryFn: () => api.alerts({ limit: 100, sort: '-timestamp' }), refetchInterval: 15000 })
-  const action = useMutation({
-    mutationFn: ({ id, name }: { id: string; name: string }) => api.alertAction(id, name, { notes: `Updated from SOC dashboard at ${new Date().toISOString()}` }),
-    onSuccess: () => client.invalidateQueries({ queryKey: ['alerts'] }),
-  })
-  const rows = filterRows(alerts.data?.items ?? [], query, ['summary', 'alert_type', 'severity', 'status'])
-  return (
-    <PageFrame title="Alerts">
-      {alerts.isLoading ? <LoadingSkeleton rows={8} /> : null}
-      {alerts.error ? <ErrorState error={alerts.error} /> : null}
-      {!alerts.isLoading && !alerts.error ? <AlertTable rows={rows} onSelect={setSelected} /> : null}
-      {selected ? (
-        <Drawer title="Alert details" onClose={() => setSelected(null)}>
-          <DetailObject data={selected} />
-          <div className="mt-4 flex flex-wrap gap-2">
-            {['acknowledge', 'assign', 'investigate', 'resolve', 'false-positive'].map((name) => (
-              <button key={name} className="btn" onClick={() => action.mutate({ id: selected.id, name })} disabled={action.isPending}>
-                {action.isPending ? <Spinner /> : null}
-                {name}
-              </button>
-            ))}
-          </div>
-        </Drawer>
-      ) : null}
-    </PageFrame>
-  )
-}
-
-function ChainsPage({ query }: { query: string }) {
-  const [selected, setSelected] = useState<AttackChain | null>(null)
-  const client = useQueryClient()
-  const chains = useQuery({ queryKey: ['chains', query], queryFn: () => api.chains({ limit: 100, sort: '-last_seen' }), refetchInterval: 15000 })
-  const detail = useQuery({ queryKey: ['chain-detail', selected?.id], queryFn: () => api.chain(selected?.id || ''), enabled: Boolean(selected?.id) })
-  const update = useMutation({
-    mutationFn: ({ id, status }: { id: string; status: string }) => api.updateChain(id, { status, notes: `Updated from dashboard at ${new Date().toISOString()}` }),
-    onSuccess: () => {
-      void client.invalidateQueries({ queryKey: ['chains'] })
-      void client.invalidateQueries({ queryKey: ['chain-detail'] })
-    },
-  })
-  const rows = filterRows(chains.data?.items ?? [], query, ['title', 'source_entity_fingerprint', 'severity', 'status'])
-  return (
-    <PageFrame title="Attack Chains">
-      {chains.isLoading ? <LoadingSkeleton rows={8} /> : null}
-      {chains.error ? <ErrorState error={chains.error} /> : null}
-      {!chains.isLoading && !chains.error ? <ChainTable rows={rows} onSelect={setSelected} /> : null}
-      {selected ? (
-        <Drawer title="Attack chain details" onClose={() => setSelected(null)}>
-          {detail.isLoading ? <LoadingSkeleton rows={4} /> : <ChainDetail chain={detail.data || selected} />}
-          <div className="mt-4 flex flex-wrap gap-2">
-            {['active', 'investigating', 'closed'].map((status) => (
-              <button key={status} className="btn" onClick={() => update.mutate({ id: selected.id, status })} disabled={update.isPending}>
-                {update.isPending ? <Spinner /> : null}
-                {status}
-              </button>
-            ))}
-          </div>
-        </Drawer>
-      ) : null}
-    </PageFrame>
-  )
-}
-
-function RiskPage({ query }: { query: string }) {
-  const client = useQueryClient()
-  const sessions = useQuery({ queryKey: ['sessions'], queryFn: () => api.sessions({ limit: 100, sort: '-risk_score' }), refetchInterval: 15000 })
-  const entities = useQuery({ queryKey: ['entity-risks'], queryFn: () => api.entityRisks({ limit: 100, sort: '-risk_score' }), refetchInterval: 15000 })
-  const refreshRisk = () => {
-    void client.invalidateQueries({ queryKey: ['entity-risks'] })
-    void client.invalidateQueries({ queryKey: ['sessions'] })
-    void client.invalidateQueries({ queryKey: ['actions'] })
-  }
-  const block = useMutation({ mutationFn: (entity: string) => api.block({ entity_fingerprint: entity, reason: 'dashboard block', minutes: 30 }), onSuccess: refreshRisk })
-  const unblock = useMutation({ mutationFn: (entity: string) => api.unblock(entity), onSuccess: refreshRisk })
-  const allow = useMutation({ mutationFn: (entity: string) => api.allowListEntity(entity), onSuccess: refreshRisk })
-  const removeAllow = useMutation({ mutationFn: (entity: string) => api.removeAllowListEntity(entity), onSuccess: refreshRisk })
-  const sessionRows = filterRows(sessions.data?.items ?? [], query, ['session_id_fingerprint'])
-  const entityRows = filterRows(entities.data?.items ?? [], query, ['entity_fingerprint', 'entity_type'])
-  return (
-    <PageFrame title="Sessions and Entity Risk">
-      <div className="grid gap-4 xl:grid-cols-2">
-        <Section title="Sessions">
-          {sessions.isLoading ? <LoadingSkeleton /> : <SessionTable rows={sessionRows} />}
-        </Section>
-        <Section title="Entities">
-          {entities.isLoading ? <LoadingSkeleton /> : <EntityTable rows={entityRows} onBlock={(entity) => block.mutate(entity)} onUnblock={(entity) => unblock.mutate(entity)} onAllow={(entity) => allow.mutate(entity)} onRemoveAllow={(entity) => removeAllow.mutate(entity)} />}
-        </Section>
-      </div>
-    </PageFrame>
-  )
-}
-
-function RulesPage({ query }: { query: string }) {
-  const client = useQueryClient()
-  const rules = useQuery({ queryKey: ['rules'], queryFn: api.rules })
-  const mutation = useMutation({
-    mutationFn: ({ id, enabled }: { id: string; enabled: boolean }) => api.setRule(id, enabled),
-    onSuccess: () => client.invalidateQueries({ queryKey: ['rules'] }),
-  })
-  const rows = filterRows(rules.data ?? [], query, ['rule_id', 'category', 'severity'])
-  const columns: Column<DetectionRule>[] = [
-    { key: 'rule', header: 'Rule', render: (row) => row.rule_id },
-    { key: 'category', header: 'Category', render: (row) => row.category },
-    { key: 'severity', header: 'Severity', render: (row) => <Badge tone={severityTone(row.severity)}>{row.severity}</Badge> },
-    { key: 'confidence', header: 'Confidence', render: (row) => `${Math.round(row.confidence * 100)}%` },
-    { key: 'mapping', header: 'Mapping', render: (row) => row.mitre || row.owasp || 'None' },
-    { key: 'counts', header: 'Counts', render: () => 'Requires backend aggregate' },
-    { key: 'enabled', header: 'Enabled', render: (row) => <button className="btn" onClick={() => mutation.mutate({ id: row.rule_id, enabled: !row.enabled })}>{row.enabled ? 'Disable' : 'Enable'}</button> },
-  ]
-  return <PageFrame title="Detection Rules">{rules.isLoading ? <LoadingSkeleton /> : <DataTable rows={rows} columns={columns} />}</PageFrame>
-}
-
-function ModelsPage({ query }: { query: string }) {
-  const [selected, setSelected] = useState<ModelArtifact | null>(null)
-  const client = useQueryClient()
-  const [message, setMessage] = useState<string | null>(null)
-  const models = useQuery({ queryKey: ['models'], queryFn: () => api.models({ limit: 100 }) })
-  const metrics = useQuery({ queryKey: ['model-metrics', selected?.id], queryFn: () => api.modelMetrics(selected?.id || ''), enabled: Boolean(selected) })
-  const runs = useQuery({ queryKey: ['training-runs'], queryFn: () => api.trainingRuns({ limit: 100 }) })
-  const predictions = useQuery({ queryKey: ['model-predictions'], queryFn: () => api.requests({ limit: 500, sort: '-timestamp' }) })
-  const refreshModels = () => void client.invalidateQueries({ queryKey: ['models'] })
-  const activate = useMutation({
-    mutationFn: (id: string) => api.activateModel(id),
-    onSuccess: () => {
-      setMessage('Model activated')
-      refreshModels()
-    },
-    onError: (error) => setMessage(error instanceof Error ? error.message : 'Activation failed'),
-  })
-  const rollback = useMutation({
-    mutationFn: (id: string) => api.rollbackModel(id),
-    onSuccess: () => {
-      setMessage('Model rolled back')
-      refreshModels()
-    },
-    onError: (error) => setMessage(error instanceof Error ? error.message : 'Rollback failed'),
-  })
-  const rows = filterRows(models.data?.items ?? [], query, ['model_name', 'version', 'model_type', 'status'])
-  const active = (models.data?.items ?? []).find((model) => model.is_active)
-  const activePredictions = (predictions.data?.items ?? []).filter((request) => {
-    const prediction = isRecord(request.metadata?.ml_prediction) ? request.metadata?.ml_prediction : null
-    return prediction?.model_version === active?.version
-  })
-  const inferenceFailures = (predictions.data?.items ?? []).filter((request) => {
-    const prediction = isRecord(request.metadata?.ml_prediction) ? request.metadata?.ml_prediction : null
-    return prediction?.available === false
-  }).length
-  const columns: Column<ModelArtifact>[] = [
-    { key: 'name', header: 'Model', render: (row) => row.model_name },
-    { key: 'version', header: 'Version', render: (row) => row.version },
-    { key: 'type', header: 'Type', render: (row) => row.model_type },
-    { key: 'status', header: 'Status', render: (row) => <Badge tone={row.is_active ? 'good' : 'neutral'}>{row.status}</Badge> },
-    { key: 'features', header: 'Feature count', render: () => 'Metadata file' },
-    { key: 'created', header: 'Created', render: (row) => formatTime(row.created_at) },
-  ]
-  return (
-    <PageFrame title="Models">
-      {message ? <div className="mb-3 border border-cyan-800 bg-cyan-950/40 px-3 py-2 text-sm text-cyan-200">{message}</div> : null}
-      {active ? (
-        <div className="mb-4 grid gap-3 md:grid-cols-4">
-          <Metric label="Active model" value={active.model_name} icon={Brain} tone="good" />
-          <Metric label="Version" value={active.version} icon={GitBranch} tone="info" />
-          <Metric label="Predictions" value={activePredictions.length} icon={Activity} />
-          <Metric label="Inference failures" value={inferenceFailures} icon={AlertTriangle} tone={inferenceFailures ? 'warn' : 'good'} />
-        </div>
-      ) : <div className="mb-4 border border-amber-900 bg-amber-950/30 px-3 py-2 text-sm text-amber-200">ML unavailable</div>}
-      <DataTable rows={rows} columns={columns} onRowClick={setSelected} empty="No model registry rows" />
-      <Section title="Training history">
-        <TrainingRunTable rows={runs.data?.items ?? []} />
-      </Section>
-      {selected ? (
-        <Drawer title="Model metrics" onClose={() => setSelected(null)}>
-          <DetailObject data={selected} />
-          <Section title="Real metrics">
-            {metrics.isLoading ? <LoadingSkeleton /> : <MetricTable rows={metrics.data?.items ?? []} />}
-          </Section>
-          <div className="mt-4 flex flex-wrap gap-2">
-            <button className="btn" onClick={() => activate.mutate(selected.id)} disabled={activate.isPending || selected.is_active}>
-              {activate.isPending ? <Spinner /> : null}
-              Activate
-            </button>
-            <button className="btn" onClick={() => rollback.mutate(selected.id)} disabled={rollback.isPending || !selected.is_active}>
-              {rollback.isPending ? <Spinner /> : null}
-              Rollback
-            </button>
-          </div>
-        </Drawer>
-      ) : null}
-    </PageFrame>
-  )
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
-function ActionsPage({ query }: { query: string }) {
-  const actions = useQuery({ queryKey: ['actions'], queryFn: () => api.responseActions({ limit: 100 }), refetchInterval: 15000 })
-  const audits = useQuery({ queryKey: ['audits'], queryFn: () => api.auditLogs({ limit: 100 }), refetchInterval: 15000 })
-  return (
-    <PageFrame title="Response Actions and Audit Logs">
-      <div className="grid gap-4 xl:grid-cols-2">
-        <Section title="Response actions">
-          <ActionTable rows={filterRows(actions.data?.items ?? [], query, ['action_type', 'entity_fingerprint', 'reason'])} />
-        </Section>
-        <Section title="Audit logs">
-          <AuditTable rows={filterRows(audits.data?.items ?? [], query, ['action_type', 'resource_type', 'actor'])} />
-        </Section>
-      </div>
-    </PageFrame>
-  )
-}
-
-function HealthPage({ events }: { events: WebSocketEvent[] }) {
-  const health = useQuery({ queryKey: ['health-page'], queryFn: api.health, refetchInterval: 10000 })
-  const ready = useQuery({ queryKey: ['ready-page'], queryFn: api.ready, refetchInterval: 10000 })
-  return (
-    <PageFrame title="System Health">
-      <div className="grid gap-4 md:grid-cols-3">
-        <Metric label="Health" value={health.data?.status || 'unknown'} icon={HeartPulse} tone={health.data?.status === 'healthy' ? 'good' : 'warn'} />
-        <Metric label="Readiness" value={ready.data?.ready ? 'ready' : 'not ready'} icon={Server} tone={ready.data?.ready ? 'good' : 'warn'} />
-        <Metric label="WebSocket events" value={events.length} icon={Wifi} tone="info" />
-      </div>
-      <Section title="Recent system events">
-        <DataTable
-          rows={events}
-          columns={[
-            { key: 'type', header: 'Type', render: (row) => <Badge tone="info">{row.type}</Badge> },
-            { key: 'time', header: 'Time', render: (row) => formatTime(row.timestamp) },
-            { key: 'data', header: 'Data', render: (row) => JSON.stringify(row.data).slice(0, 120) },
-          ]}
-          empty="No WebSocket events"
-        />
-      </Section>
-    </PageFrame>
-  )
-}
-
-function SettingsPage({ query }: { query: string }) {
-  const client = useQueryClient()
-  const [drafts, setDrafts] = useState<Record<string, string>>({})
-  const [message, setMessage] = useState<string | null>(null)
-  const settings = useQuery({ queryKey: ['settings'], queryFn: api.settings })
-  const save = useMutation({
-    mutationFn: ({ key, value }: { key: string; value: string }) => api.updateSetting(key, value),
-    onSuccess: () => {
-      setMessage('Setting saved')
-      void client.invalidateQueries({ queryKey: ['settings'] })
-    },
-    onError: (error) => setMessage(error instanceof Error ? error.message : 'Setting save failed'),
-  })
-  const reset = useMutation({
-    mutationFn: api.resetSettings,
-    onSuccess: () => {
-      setDrafts({})
-      setMessage('Defaults restored')
-      void client.invalidateQueries({ queryKey: ['settings'] })
-    },
-    onError: (error) => setMessage(error instanceof Error ? error.message : 'Reset failed'),
-  })
-  const rows = filterRows(settings.data?.items ?? [], query, ['key', 'description'])
-  return (
-    <PageFrame title="Settings" action={<button className="btn" onClick={() => reset.mutate()} disabled={reset.isPending}>{reset.isPending ? <Spinner /> : null}Reset defaults</button>}>
-      {message ? <div className="mb-3 border border-cyan-800 bg-cyan-950/40 px-3 py-2 text-sm text-cyan-200">{message}</div> : null}
-      <DataTable
-        rows={rows}
-        columns={[
-          { key: 'key', header: 'Key', render: (row) => row.key },
-          {
-            key: 'value',
-            header: 'Value',
-            render: (row) =>
-              isSecretSetting(row) ? (
-                maskSetting(row)
-              ) : (
-                <input
-                  className="h-8 w-full min-w-40 rounded border border-zinc-800 bg-zinc-900 px-2 text-sm"
-                  value={drafts[row.key] ?? row.value}
-                  onChange={(event) => setDrafts((current) => ({ ...current, [row.key]: event.target.value }))}
-                />
-              ),
-          },
-          { key: 'description', header: 'Description', render: (row) => row.description || '' },
-          {
-            key: 'save',
-            header: 'Save',
-            render: (row) => (
-              <button className="btn" onClick={() => save.mutate({ key: row.key, value: drafts[row.key] ?? row.value })} disabled={save.isPending || isSecretSetting(row)}>
-                {save.isPending ? <Spinner /> : null}
-                Save
-              </button>
-            ),
-          },
-        ]}
-        empty="No settings"
-      />
-    </PageFrame>
-  )
-}
-
-function PageFrame({ title, children, action }: { title: string; children: React.ReactNode; action?: React.ReactNode }) {
-  return (
-    <div>
-      <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-        <h1 className="text-xl font-semibold text-zinc-100">{title}</h1>
-        {action}
-      </div>
-      {children}
-    </div>
-  )
-}
-
-function FilterBar() {
-  return (
-    <div className="mb-3 flex flex-wrap gap-2 border border-zinc-800 bg-zinc-950 p-3">
-      <Badge tone="info"><Filter className="h-3 w-3" />Backend filters active</Badge>
-      <Badge tone="neutral"><SlidersHorizontal className="h-3 w-3" />Sort newest first</Badge>
-    </div>
-  )
-}
-
-function RealtimeStrip({ events }: { events: WebSocketEvent[] }) {
-  return (
-    <div className="mb-3 flex flex-wrap gap-2">
-      {events.slice(0, 5).map((event, index) => (
-        <Badge key={`${event.timestamp}-${index}`} tone="info">{event.type}</Badge>
-      ))}
-    </div>
-  )
-}
-
-function AlertTable({ rows, onSelect }: { rows: Alert[]; onSelect?: (row: Alert) => void }) {
-  const columns: Column<Alert>[] = [
-    { key: 'time', header: 'Time', render: (row) => formatTime(row.timestamp) },
-    { key: 'severity', header: 'Severity', render: (row) => <Badge tone={severityTone(row.severity)}>{row.severity}</Badge> },
-    { key: 'status', header: 'Status', render: (row) => <Badge tone={row.status === 'OPEN' ? 'warn' : 'good'}>{row.status}</Badge> },
-    { key: 'type', header: 'Type', render: (row) => row.alert_type },
-    { key: 'summary', header: 'Summary', render: (row) => row.summary },
-    { key: 'risk', header: 'Risk', render: (row) => <RiskBadge value={row.risk_score} /> },
-  ]
-  return <DataTable rows={rows} columns={columns} onRowClick={onSelect} empty="No alerts" />
-}
-
-function ChainTable({ rows, onSelect }: { rows: AttackChain[]; onSelect?: (row: AttackChain) => void }) {
-  const columns: Column<AttackChain>[] = [
-    { key: 'title', header: 'Chain', render: (row) => row.title },
-    { key: 'severity', header: 'Severity', render: (row) => <Badge tone={severityTone(row.severity)}>{row.severity}</Badge> },
-    { key: 'risk', header: 'Risk', render: (row) => <RiskBadge value={row.risk_score} /> },
-    { key: 'status', header: 'Status', render: (row) => row.status },
-    { key: 'source', header: 'Source', render: (row) => short(row.source_entity_fingerprint) },
-    { key: 'last', header: 'Last seen', render: (row) => formatTime(row.last_seen) },
-  ]
-  return <DataTable rows={rows} columns={columns} onRowClick={onSelect} empty="No attack chains" />
-}
-
-function SessionTable({ rows }: { rows: SessionProfile[] }) {
+function AlertTable({ rows, onSelect, onAction, busy }: { rows: Alert[]; onSelect: (row: Alert) => void; onAction: (id: string, action: string) => void; busy: boolean }) {
   return (
     <DataTable
       rows={rows}
       columns={[
-        { key: 'session', header: 'Session', render: (row) => short(row.session_id_fingerprint) },
-        { key: 'requests', header: 'Requests', render: (row) => row.request_count },
-        { key: 'errors', header: 'Errors', render: (row) => row.error_count },
-        { key: 'anomaly', header: 'Anomaly', render: (row) => row.anomaly_score.toFixed(1) },
-        { key: 'risk', header: 'Risk', render: (row) => <RiskBadge value={row.risk_score} /> },
-        { key: 'blocked', header: 'Blocked', render: (row) => <Badge tone={row.is_blocked ? 'bad' : 'good'}>{row.is_blocked ? 'yes' : 'no'}</Badge> },
-      ]}
-      empty="No sessions"
-    />
-  )
-}
-
-function EntityTable({
-  rows,
-  onBlock,
-  onUnblock,
-  onAllow,
-  onRemoveAllow,
-}: {
-  rows: EntityRisk[]
-  onBlock?: (entity: string) => void
-  onUnblock?: (entity: string) => void
-  onAllow?: (entity: string) => void
-  onRemoveAllow?: (entity: string) => void
-}) {
-  return (
-    <DataTable
-      rows={rows}
-      columns={[
-        { key: 'entity', header: 'Entity', render: (row) => short(row.entity_fingerprint) },
-        { key: 'type', header: 'Type', render: (row) => row.entity_type },
-        { key: 'risk', header: 'Risk', render: (row) => <RiskBadge value={row.risk_score} /> },
-        { key: 'allow', header: 'Allow-list', render: (row) => <Badge tone={row.is_whitelisted ? 'good' : 'neutral'}>{row.is_whitelisted ? 'yes' : 'no'}</Badge> },
-        { key: 'block', header: 'Blocked', render: (row) => <Badge tone={row.is_blacklisted ? 'bad' : 'neutral'}>{row.is_blacklisted ? 'yes' : 'no'}</Badge> },
+        { key: 'time', header: 'Time', render: (row) => formatTime(row.timestamp) },
+        { key: 'severity', header: 'Severity', render: (row) => <Badge tone={severityTone(row.severity)}>{row.severity}</Badge> },
+        { key: 'title', header: 'Title', render: (row) => row.summary, className: 'min-w-64' },
+        { key: 'category', header: 'Category', render: (row) => <Badge tone="info">{row.alert_type}</Badge> },
+        { key: 'risk', header: 'Risk score', render: (row) => <RiskBadge value={row.risk_score} /> },
+        { key: 'source', header: 'Source/session', render: (row) => short(String(row.details?.source_ip_fingerprint ?? row.request_id)) },
+        { key: 'status', header: 'Status', render: (row) => <Badge tone={row.status === 'OPEN' ? 'warn' : 'good'}>{row.status}</Badge> },
         {
           key: 'actions',
           header: 'Actions',
           render: (row) => (
             <div className="flex flex-wrap gap-1">
-              <button className="btn" onClick={() => onBlock?.(row.entity_fingerprint)}>Block</button>
-              <button className="btn" onClick={() => onUnblock?.(row.entity_fingerprint)}>Unblock</button>
-              <button className="btn" onClick={() => (row.is_whitelisted ? onRemoveAllow?.(row.entity_fingerprint) : onAllow?.(row.entity_fingerprint))}>
-                {row.is_whitelisted ? 'Remove allow' : 'Allow-list'}
-              </button>
+              <button className="btn" disabled={busy} onClick={(event) => { event.stopPropagation(); onAction(row.id, 'acknowledge') }}>Ack</button>
+              <button className="btn" disabled={busy} onClick={(event) => { event.stopPropagation(); onAction(row.id, 'investigate') }}>Investigate</button>
+              <button className="btn" disabled={busy} onClick={(event) => { event.stopPropagation(); onAction(row.id, 'resolve') }}>Resolve</button>
             </div>
           ),
         },
       ]}
-      empty="No entity risk rows"
+      onRowClick={onSelect}
+      empty="No security alerts"
     />
   )
 }
 
-function ActionTable({ rows }: { rows: ResponseAction[] }) {
+function ChainCard({ chain, onSelect }: { chain: AttackChain; onSelect: (chain: AttackChain) => void }) {
+  const stages = chain.stages?.length ? chain.stages : inferredStages(chain)
+  return (
+    <button className="rounded border border-white/10 bg-white/[0.025] p-4 text-left hover:border-cyan-500/40" onClick={() => onSelect(chain)}>
+      <div className="mb-3 flex items-start justify-between gap-3">
+        <div>
+          <div className="font-semibold text-zinc-100">{chain.title}</div>
+          <div className="mt-1 text-xs text-zinc-500">{short(chain.id)} · {short(chain.source_entity_fingerprint)}</div>
+        </div>
+        <RiskBadge value={chain.risk_score} />
+      </div>
+      <div className="mb-3 flex flex-wrap gap-2">
+        <Badge tone={severityTone(chain.severity)}>{chain.severity}</Badge>
+        <Badge tone={chain.status === 'active' ? 'warn' : 'good'}>{chain.status}</Badge>
+        <Badge tone="info">{Math.round(chain.confidence * 100)}% confidence</Badge>
+      </div>
+      <div className="space-y-2">
+        {stages.slice(0, 6).map((stage, index) => (
+          <div key={`${stage.stage}-${index}`} className="flex items-center gap-2 text-sm text-zinc-300">
+            <span className="h-2 w-2 rounded-full bg-cyan-400" />
+            <span>{stage.stage}</span>
+          </div>
+        ))}
+      </div>
+      <div className="mt-3 flex justify-between text-xs text-zinc-500">
+        <span>First {formatTime(chain.first_seen)}</span>
+        <span>Last {formatTime(chain.last_seen)}</span>
+      </div>
+    </button>
+  )
+}
+
+function ChainDetail({ chain }: { chain: AttackChain }) {
+  const stages = chain.stages?.length ? chain.stages : inferredStages(chain)
+  return (
+    <div className="space-y-4">
+      <DetailGrid data={{ 'Chain ID': chain.id, 'Session/source': chain.source_entity_fingerprint, Status: chain.status, 'Total risk': chain.risk_score, 'First seen': formatTime(chain.first_seen), 'Last seen': formatTime(chain.last_seen) }} />
+      <Section title="Timeline">
+        <div className="space-y-3">
+          {stages.map((stage, index) => (
+            <div key={`${stage.stage}-${index}`} className="border-l-2 border-cyan-700 pl-3">
+              <div className="font-medium">{stage.stage}</div>
+              <div className="text-sm text-zinc-500">evidence {stage.evidence_count} · confidence {Math.round(stage.confidence * 100)}%</div>
+            </div>
+          ))}
+        </div>
+      </Section>
+    </div>
+  )
+}
+
+function ModelTable({ rows, onSelect }: { rows: ModelArtifact[]; onSelect: (row: ModelArtifact) => void }) {
   return (
     <DataTable
       rows={rows}
       columns={[
-        { key: 'time', header: 'Time', render: (row) => formatTime(row.timestamp) },
-        { key: 'action', header: 'Action', render: (row) => row.action_type },
-        { key: 'entity', header: 'Entity', render: (row) => short(row.entity_fingerprint) },
-        { key: 'status', header: 'Status', render: (row) => <Badge tone={row.status === 'completed' ? 'good' : 'warn'}>{row.status}</Badge> },
-        { key: 'reason', header: 'Reason', render: (row) => row.reason },
+        { key: 'model', header: 'Model', render: (row) => row.model_name },
+        { key: 'version', header: 'Version', render: (row) => row.version },
+        { key: 'type', header: 'Type', render: (row) => row.model_type },
+        { key: 'date', header: 'Training date', render: (row) => formatTime(row.created_at) },
+        { key: 'status', header: 'Status', render: (row) => <Badge tone={row.is_active ? 'good' : 'neutral'}>{row.status}</Badge> },
+        { key: 'active', header: 'Active', render: (row) => row.is_active ? 'yes' : 'no' },
       ]}
-      empty="No response actions"
+      onRowClick={onSelect}
+      empty="No model artifacts"
     />
   )
 }
 
-function AuditTable({ rows }: { rows: AuditLog[] }) {
-  return (
-    <DataTable
-      rows={rows}
-      columns={[
-        { key: 'time', header: 'Time', render: (row) => formatTime(row.timestamp) },
-        { key: 'action', header: 'Action', render: (row) => row.action_type },
-        { key: 'resource', header: 'Resource', render: (row) => `${row.resource_type}:${short(row.resource_id)}` },
-        { key: 'actor', header: 'Actor', render: (row) => row.actor },
-        { key: 'status', header: 'Status', render: (row) => row.status },
-      ]}
-      empty="No audit logs"
-    />
-  )
-}
-
-function TrainingRunTable({ rows }: { rows: Array<{ run_name: string; status: string; dataset_size: number; training_duration_seconds: number; created_at: string }> }) {
-  return (
-    <DataTable
-      rows={rows}
-      columns={[
-        { key: 'run', header: 'Run', render: (row) => row.run_name },
-        { key: 'status', header: 'Status', render: (row) => row.status },
-        { key: 'size', header: 'Dataset', render: (row) => row.dataset_size },
-        { key: 'duration', header: 'Duration', render: (row) => `${row.training_duration_seconds}s` },
-        { key: 'created', header: 'Created', render: (row) => formatTime(row.created_at) },
-      ]}
-      empty="No training runs"
-    />
-  )
-}
-
-function MetricTable({ rows }: { rows: Array<{ metric_name: string; metric_value: number; metric_type: string; dataset_size: number; recorded_at: string }> }) {
+function MetricTable({ rows }: { rows: ModelMetric[] }) {
   return (
     <DataTable
       rows={rows}
@@ -922,18 +838,216 @@ function MetricTable({ rows }: { rows: Array<{ metric_name: string; metric_value
         { key: 'name', header: 'Metric', render: (row) => row.metric_name },
         { key: 'value', header: 'Value', render: (row) => row.metric_value.toFixed(4) },
         { key: 'type', header: 'Type', render: (row) => row.metric_type },
-        { key: 'size', header: 'Dataset', render: (row) => row.dataset_size },
-        { key: 'time', header: 'Recorded', render: (row) => formatTime(row.recorded_at) },
+        { key: 'dataset', header: 'Dataset', render: (row) => row.dataset_size },
+        { key: 'recorded', header: 'Recorded', render: (row) => formatTime(row.recorded_at) },
       ]}
       empty="No model metrics"
     />
   )
 }
 
-function ChartPanel({ title, children }: { title: string; children: React.ReactNode }) {
+function ActionTable({ rows, query }: { rows: ResponseAction[]; query: { isLoading: boolean; error: unknown } }) {
   return (
-    <section className="h-72 border border-zinc-800 bg-zinc-950 p-4">
-      <h2 className="mb-3 text-sm font-semibold uppercase tracking-wide text-zinc-400">{title}</h2>
+    <>
+      <QueryState query={query} />
+      {!query.isLoading && !query.error ? (
+        <DataTable
+          rows={rows}
+          columns={[
+            { key: 'time', header: 'Time', render: (row) => formatTime(row.timestamp) },
+            { key: 'action', header: 'Action type', render: (row) => row.action_type },
+            { key: 'entity', header: 'Entity', render: (row) => short(row.entity_fingerprint) },
+            { key: 'reason', header: 'Reason', render: (row) => row.reason },
+            { key: 'status', header: 'Status', render: (row) => <Badge tone={row.status === 'completed' ? 'good' : 'warn'}>{row.status}</Badge> },
+            { key: 'expiry', header: 'Expiry', render: (row) => String(row.details?.expires_at ?? 'none') },
+          ]}
+          empty="No response actions"
+        />
+      ) : null}
+    </>
+  )
+}
+
+function BlockedTable({ rows, query }: { rows: BlockedEntity[]; query: { isLoading: boolean; error: unknown } }) {
+  const client = useQueryClient()
+  const unblock = useMutation({ mutationFn: api.unblock, onSuccess: () => void client.invalidateQueries({ queryKey: ['blocked-entities'] }) })
+  return (
+    <>
+      <QueryState query={query} />
+      {!query.isLoading && !query.error ? (
+        <DataTable
+          rows={rows}
+          columns={[
+            { key: 'entity', header: 'Entity fingerprint', render: (row) => short(row.entity_fingerprint) },
+            { key: 'type', header: 'Entity type', render: (row) => row.entity_type },
+            { key: 'reason', header: 'Reason', render: (row) => row.reason },
+            { key: 'blocked', header: 'Blocked at', render: (row) => formatTime(row.blocked_at) },
+            { key: 'expires', header: 'Expires at', render: (row) => row.expires_at ? formatTime(row.expires_at) : 'manual' },
+            { key: 'status', header: 'Status', render: (row) => <Badge tone={row.is_active ? 'bad' : 'good'}>{row.is_active ? 'active' : 'expired'}</Badge> },
+            { key: 'action', header: 'Action', render: (row) => <button className="btn" disabled={!row.is_active || unblock.isPending} onClick={() => unblock.mutate(row.entity_fingerprint)}>{unblock.isPending ? <Spinner /> : null}Unblock</button> },
+          ]}
+          empty="No blocked entities"
+        />
+      ) : null}
+    </>
+  )
+}
+
+function AuditTable({ rows, query }: { rows: AuditLog[]; query: { isLoading: boolean; error: unknown } }) {
+  return (
+    <>
+      <QueryState query={query} />
+      {!query.isLoading && !query.error ? (
+        <DataTable
+          rows={rows}
+          columns={[
+            { key: 'time', header: 'Time', render: (row) => formatTime(row.timestamp) },
+            { key: 'actor', header: 'Actor', render: (row) => row.actor },
+            { key: 'action', header: 'Action', render: (row) => row.action_type },
+            { key: 'resource', header: 'Resource', render: (row) => `${row.resource_type}:${short(row.resource_id)}` },
+            { key: 'status', header: 'Status', render: (row) => <Badge tone={row.status === 'success' ? 'good' : 'warn'}>{row.status}</Badge> },
+            { key: 'details', header: 'Details', render: (row) => JSON.stringify(row.details ?? {}).slice(0, 80) },
+          ]}
+          empty="No audit logs"
+        />
+      ) : null}
+    </>
+  )
+}
+
+function SettingsGroup({
+  title,
+  keys,
+  rows,
+  drafts,
+  setDrafts,
+  onSave,
+  busy,
+}: {
+  title: string
+  keys: string[]
+  rows: SystemSetting[]
+  drafts: Record<string, string>
+  setDrafts: (updater: (current: Record<string, string>) => Record<string, string>) => void
+  onSave: (key: string, value: string) => void
+  busy: boolean
+}) {
+  const selected = keys.map((key) => rows.find((row) => row.key === key) ?? ({ id: key, key, value: '', description: 'Backend setting unavailable' } as SystemSetting))
+  return (
+    <section className="rounded border border-white/10 bg-white/[0.025] p-4">
+      <h2 className="mb-3 text-sm font-semibold uppercase text-zinc-400">{title}</h2>
+      <div className="space-y-3">
+        {selected.map((row) => (
+          <div key={row.key}>
+            <label className="mb-1 block text-xs text-zinc-500">{row.key}</label>
+            <div className="flex gap-2">
+              <SettingInput setting={row} value={drafts[row.key] ?? row.value} onChange={(value) => setDrafts((current) => ({ ...current, [row.key]: value }))} />
+              <button className="btn shrink-0" disabled={busy || !row.id} onClick={() => onSave(row.key, drafts[row.key] ?? row.value)}>Save</button>
+            </div>
+            <p className="mt-1 text-xs text-zinc-600">{row.description}</p>
+          </div>
+        ))}
+      </div>
+    </section>
+  )
+}
+
+function SettingInput({ setting, value, onChange }: { setting: SystemSetting; value: string; onChange: (value: string) => void }) {
+  if (setting.key === 'response_mode') return <Select compact label="" value={value} onChange={onChange} options={['monitor_only', 'alert_only', 'temporary_block', 'strict']} />
+  if (setting.key === 'dashboard_theme') return <Select compact label="" value={value} onChange={onChange} options={['dark', 'system']} />
+  if (['ml_enabled', 'block_enabled', 'critical_override', 'dashboard_show_low_risk'].includes(setting.key)) return <Select compact label="" value={value} onChange={onChange} options={['true', 'false']} />
+  return <input className="h-9 min-w-0 flex-1 rounded border border-white/10 bg-[#0b1118] px-3 text-sm text-zinc-100 outline-none focus:border-cyan-600" value={value} onChange={(event) => onChange(event.target.value)} />
+}
+
+function Metric({ label, value, icon: Icon, tone = 'neutral' }: { label: string; value: string | number; icon: typeof Activity; tone?: 'neutral' | 'good' | 'warn' | 'bad' | 'info' }) {
+  return (
+    <div className="rounded border border-white/10 bg-white/[0.025] p-4">
+      <div className="flex items-center justify-between">
+        <span className="text-sm text-zinc-500">{label}</span>
+        <Badge tone={tone}><Icon className="h-3 w-3" /></Badge>
+      </div>
+      <div className="mt-3 truncate text-2xl font-semibold text-zinc-100">{value}</div>
+    </div>
+  )
+}
+
+function PageFrame({ title, subtitle, children, action }: { title: string; subtitle?: string; children: ReactNode; action?: ReactNode }) {
+  return (
+    <div>
+      <div className="mb-5 flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <h1 className="text-2xl font-semibold tracking-tight text-zinc-100">{title}</h1>
+          {subtitle ? <p className="mt-1 text-sm text-zinc-500">{subtitle}</p> : null}
+        </div>
+        {action}
+      </div>
+      {children}
+    </div>
+  )
+}
+
+function Input({ label, value, onChange, placeholder, type = 'text' }: { label: string; value: string; onChange: (value: string) => void; placeholder?: string; type?: string }) {
+  return (
+    <label className="block">
+      {label ? <span className="mb-1 block text-xs text-zinc-500">{label}</span> : null}
+      <div className="relative">
+        {type === 'text' ? <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-zinc-600" /> : null}
+        <input className={`h-9 w-full rounded border border-white/10 bg-[#0b1118] px-3 text-sm text-zinc-100 outline-none focus:border-cyan-600 ${type === 'text' ? 'pl-9' : ''}`} type={type} value={value} onChange={(event) => onChange(event.target.value)} placeholder={placeholder} />
+      </div>
+    </label>
+  )
+}
+
+function Select({ label, value, onChange, options, compact = false }: { label: string; value: string; onChange: (value: string) => void; options: string[]; compact?: boolean }) {
+  return (
+    <label className={compact ? 'min-w-0 flex-1' : 'block'}>
+      {label ? <span className="mb-1 block text-xs text-zinc-500">{label}</span> : null}
+      <select className="h-9 w-full rounded border border-white/10 bg-[#0b1118] px-3 text-sm text-zinc-100 outline-none focus:border-cyan-600" value={value} onChange={(event) => onChange(event.target.value)}>
+        {options.map((option) => <option key={option} value={option}>{option || 'Any'}</option>)}
+      </select>
+    </label>
+  )
+}
+
+function Tabs<T extends string>({ value, onChange, items }: { value: T; onChange: (value: T) => void; items: Array<[T, string]> }) {
+  return (
+    <div className="mb-4 inline-flex rounded border border-white/10 bg-white/[0.025] p-1">
+      {items.map(([id, label]) => <button key={id} className={`rounded px-3 py-1.5 text-sm ${value === id ? 'bg-cyan-500/15 text-cyan-100' : 'text-zinc-400'}`} onClick={() => onChange(id)}>{label}</button>)}
+    </div>
+  )
+}
+
+function PaginationControls({ filters, onChange, total }: { filters: HistoryFilters; onChange: (value: HistoryFilters) => void; total: number }) {
+  return (
+    <div className="mb-3 flex items-center justify-between text-sm text-zinc-500">
+      <span>{total} records</span>
+      <div className="flex gap-2">
+        <button className="btn" disabled={filters.offset === 0} onClick={() => onChange({ ...filters, offset: Math.max(0, filters.offset - filters.pageSize) })}>Previous</button>
+        <button className="btn" disabled={filters.offset + filters.pageSize >= total} onClick={() => onChange({ ...filters, offset: filters.offset + filters.pageSize })}>Next</button>
+      </div>
+    </div>
+  )
+}
+
+function QueryState({ query }: { query: { isLoading: boolean; error: unknown } }) {
+  if (query.isLoading) return <LoadingSkeleton rows={6} />
+  if (query.error) return <ErrorState error={query.error} />
+  return null
+}
+
+function RealtimeStrip({ events }: { events: WebSocketEvent[] }) {
+  if (!events.length) return null
+  return (
+    <div className="mb-3 flex flex-wrap gap-2">
+      {events.slice(0, 5).map((event, index) => <Badge key={`${event.timestamp}-${index}`} tone="info"><Bell className="h-3 w-3" />{event.type}</Badge>)}
+    </div>
+  )
+}
+
+function ChartPanel({ title, children }: { title: string; children: ReactNode }) {
+  return (
+    <section className="h-80 rounded border border-white/10 bg-white/[0.025] p-4">
+      <h2 className="mb-3 flex items-center gap-2 text-sm font-semibold uppercase text-zinc-400"><SlidersHorizontal className="h-3 w-3" />{title}</h2>
       {children}
     </section>
   )
@@ -944,10 +1058,10 @@ function LineChartView({ data }: { data: Array<{ name: string; value: number }> 
   return (
     <ResponsiveContainer width="100%" height="85%">
       <LineChart data={data}>
-        <CartesianGrid stroke="#27272a" />
+        <CartesianGrid stroke="#25303a" />
         <XAxis dataKey="name" stroke="#a1a1aa" />
         <YAxis stroke="#a1a1aa" allowDecimals={false} />
-        <Tooltip contentStyle={{ background: '#09090b', border: '1px solid #27272a' }} />
+        <Tooltip contentStyle={{ background: '#0b1118', border: '1px solid #25303a' }} />
         <Line type="monotone" dataKey="value" stroke="#22d3ee" strokeWidth={2} dot={false} />
       </LineChart>
     </ResponsiveContainer>
@@ -959,11 +1073,11 @@ function BarChartView({ data }: { data: Array<{ name: string; value: number }> }
   return (
     <ResponsiveContainer width="100%" height="85%">
       <BarChart data={data.slice(0, 8)}>
-        <CartesianGrid stroke="#27272a" />
+        <CartesianGrid stroke="#25303a" />
         <XAxis dataKey="name" stroke="#a1a1aa" />
         <YAxis stroke="#a1a1aa" allowDecimals={false} />
-        <Tooltip contentStyle={{ background: '#09090b', border: '1px solid #27272a' }} />
-        <Bar dataKey="value" fill="#34d399" />
+        <Tooltip contentStyle={{ background: '#0b1118', border: '1px solid #25303a' }} />
+        <Bar dataKey="value" fill="#34d399" radius={[3, 3, 0, 0]} />
       </BarChart>
     </ResponsiveContainer>
   )
@@ -971,90 +1085,197 @@ function BarChartView({ data }: { data: Array<{ name: string; value: number }> }
 
 function PieChartView({ data }: { data: Array<{ name: string; value: number }> }) {
   if (data.length === 0) return <EmptyState title="No chart data" />
-  const colors = ['#22d3ee', '#34d399', '#f59e0b', '#ef4444', '#a78bfa']
+  const colors = ['#22d3ee', '#34d399', '#f59e0b', '#ef4444', '#a78bfa', '#fb7185']
   return (
     <ResponsiveContainer width="100%" height="85%">
       <PieChart>
-        <Pie data={data} dataKey="value" nameKey="name" outerRadius={82} label>
-          {data.map((entry, index) => (
-            <Cell key={entry.name} fill={colors[index % colors.length]} />
-          ))}
+        <Pie data={data} dataKey="value" nameKey="name" outerRadius={92} label>
+          {data.map((entry, index) => <Cell key={entry.name} fill={colors[index % colors.length]} />)}
         </Pie>
-        <Tooltip contentStyle={{ background: '#09090b', border: '1px solid #27272a' }} />
+        <Tooltip contentStyle={{ background: '#0b1118', border: '1px solid #25303a' }} />
       </PieChart>
     </ResponsiveContainer>
   )
 }
 
-function ChainDetail({ chain }: { chain: AttackChain }) {
+function DetailGrid({ data }: { data: Record<string, unknown> }) {
   return (
-    <div className="space-y-4">
-      <DetailObject data={chain} />
-      <Section title="Timeline">
-        <div className="space-y-3">
-          {(chain.stages ?? []).map((stage) => (
-            <div key={stage.id} className="border-l-2 border-cyan-700 pl-3">
-              <div className="font-medium">{stage.stage}</div>
-              <div className="text-sm text-zinc-500">
-                {formatTime(stage.first_detected)} · evidence {stage.evidence_count} · confidence {Math.round(stage.confidence * 100)}%
-              </div>
-            </div>
-          ))}
+    <div className="grid gap-2 md:grid-cols-2">
+      {Object.entries(data).map(([key, value]) => (
+        <div key={key} className="rounded border border-white/10 bg-white/[0.025] p-3">
+          <div className="text-xs uppercase text-zinc-500">{key}</div>
+          <div className="mt-1 break-all text-sm text-zinc-100">{String(value ?? 'none')}</div>
         </div>
-      </Section>
+      ))}
     </div>
   )
 }
 
 function DetailObject({ data }: { data: unknown }) {
-  return <pre className="overflow-auto border border-zinc-800 bg-zinc-900 p-3 text-xs text-zinc-300">{safeJson(data)}</pre>
+  return <pre className="overflow-auto rounded border border-white/10 bg-[#0b1118] p-3 text-xs text-zinc-300">{safeJson(data)}</pre>
 }
 
-function groupCount<T extends Record<string, unknown>>(rows: T[], key: keyof T) {
-  return topCount(rows.map((row) => String(row[key] ?? 'unknown')))
-}
-
-function topCount(values: string[]) {
-  const counts = new Map<string, number>()
-  values.forEach((value) => counts.set(value || 'unknown', (counts.get(value || 'unknown') ?? 0) + 1))
-  return Array.from(counts.entries())
-    .map(([name, value]) => ({ name: name.length > 18 ? `${name.slice(0, 18)}…` : name, value }))
-    .sort((a, b) => b.value - a.value)
-}
-
-function timeSeries(alerts: Alert[]) {
-  const counts = new Map<string, number>()
-  alerts.forEach((alert) => {
-    const key = new Date(alert.timestamp).toLocaleDateString()
-    counts.set(key, (counts.get(key) ?? 0) + 1)
+function applyTrafficFilters<T extends LiveFilters | HistoryFilters>(rows: TrafficRequest[], filters: T, todayOnly: boolean) {
+  const today = ymd(new Date())
+  return rows.filter((row) => {
+    const date = new Date(row.timestamp)
+    const rowDate = ymd(date)
+    if (todayOnly && rowDate !== today) return false
+    if (!todayOnly && rowDate >= today && !(filters as HistoryFilters).fromDate) return false
+    if (todayOnly) {
+      const hm = date.toTimeString().slice(0, 5)
+      if (filters.startTime && hm < filters.startTime) return false
+      if (filters.endTime && hm > filters.endTime) return false
+    }
+    if (filters.search && !contains(`${row.path} ${row.url}`, filters.search)) return false
+    if (filters.method && row.method !== filters.method) return false
+    if (filters.status && !String(trafficStatus(row)).startsWith(filters.status)) return false
+    if (filters.decision && decision(row) !== filters.decision) return false
+    if (filters.severity && severityForRisk(risk(row)) !== filters.severity) return false
+    if (filters.category && category(row) !== filters.category) return false
+    if (filters.source && !contains(`${row.source_ip_fingerprint} ${row.session_id}`, filters.source)) return false
+    if (filters.quick === 'High risk' && risk(row) < 60) return false
+    if (filters.quick === 'Blocked' && decision(row) !== 'blocked') return false
+    if (filters.quick === 'Attacks' && category(row) === 'normal') return false
+    if (filters.quick === 'Login failures' && !(contains(row.path, 'login') && String(trafficStatus(row)).startsWith('4'))) return false
+    if (filters.quick === 'Admin probing' && !contains(row.path, 'admin')) return false
+    return true
   })
-  return Array.from(counts.entries()).map(([name, value]) => ({ name, value }))
 }
 
-function filterRows<T extends Record<string, unknown>>(rows: T[], query: string, keys: Array<keyof T>) {
-  if (!query.trim()) return rows
-  const needle = query.toLowerCase()
-  return rows.filter((row) => keys.some((key) => String(row[key] ?? '').toLowerCase().includes(needle)))
+function applyAlertFilters(rows: Alert[], filters: AlertFilters) {
+  return rows.filter((row) => {
+    if (filters.category && !contains(row.alert_type, filters.category)) return false
+    if (filters.source && !contains(String(row.details?.source_ip_fingerprint ?? row.request_id), filters.source)) return false
+    if (filters.search && !contains(`${row.summary} ${row.alert_type} ${row.severity} ${row.status}`, filters.search)) return false
+    if (!dateInRange(row.timestamp, filters.fromDate, filters.toDate)) return false
+    return true
+  })
 }
 
-function short(value: string) {
-  return value.length > 14 ? `${value.slice(0, 12)}…` : value
+function applyChainFilters(rows: AttackChain[], filters: ChainFilters) {
+  return rows.filter((row) => {
+    if (filters.severity && row.severity !== filters.severity) return false
+    if (filters.source && !contains(row.source_entity_fingerprint, filters.source)) return false
+    if (!dateInRange(row.last_seen, filters.fromDate, filters.toDate)) return false
+    return true
+  })
 }
 
-function formatTime(value: string) {
-  const date = new Date(value)
-  if (Number.isNaN(date.getTime())) return value
-  return date.toLocaleString()
+function applyActionFilters(rows: ResponseAction[], filters: ResponseFilters) {
+  return rows.filter((row) => basicResponseMatch(`${row.action_type} ${row.reason}`, row.entity_fingerprint, row.status, row.timestamp, filters))
+}
+
+function applyBlockFilters(rows: BlockedEntity[], filters: ResponseFilters) {
+  return rows.filter((row) => basicResponseMatch(`${row.reason} ${row.entity_type}`, row.entity_fingerprint, row.is_active ? 'active' : 'expired', row.blocked_at, filters))
+}
+
+function applyAuditFilters(rows: AuditLog[], filters: ResponseFilters) {
+  return rows.filter((row) => basicResponseMatch(`${row.action_type} ${row.resource_type} ${row.actor}`, row.resource_id, row.status, row.timestamp, filters))
+}
+
+function basicResponseMatch(text: string, entity: string, status: string, timestamp: string, filters: ResponseFilters) {
+  if (filters.actionType && !contains(text, filters.actionType)) return false
+  if (filters.status && !contains(status, filters.status)) return false
+  if (filters.entity && !contains(entity, filters.entity)) return false
+  if (filters.search && !contains(`${text} ${entity} ${status}`, filters.search)) return false
+  if (!dateInRange(timestamp, filters.fromDate, filters.toDate)) return false
+  return true
+}
+
+function risk(row: TrafficRequest) {
+  return Number(row.request_risk_score ?? row.risk_score ?? 0)
+}
+
+function decision(row: TrafficRequest) {
+  return row.decision ?? (row.is_blocked ? 'blocked' : 'allowed')
+}
+
+function category(row: TrafficRequest) {
+  const metadata = row.metadata ?? {}
+  const direct = metadata.category ?? metadata.attack_category ?? metadata.primary_category
+  if (typeof direct === 'string') return normalizeCategory(direct)
+  const detections = metadata.detection_categories
+  if (Array.isArray(detections) && detections.length) return normalizeCategory(String(detections[0]))
+  return risk(row) >= 30 ? 'recon' : 'normal'
+}
+
+function modelPrediction(row: TrafficRequest) {
+  const ml = isRecord(row.metadata?.ml_prediction) ? row.metadata?.ml_prediction : null
+  const prediction = ml?.predicted_class ?? ml?.label ?? ml?.class
+  return prediction ? <Badge tone={String(prediction).toLowerCase().includes('normal') ? 'good' : 'warn'}>{String(prediction)}</Badge> : <Badge tone="neutral">unavailable</Badge>
 }
 
 function trafficStatus(row: TrafficRequest): string | number {
   const metadataStatus = row.metadata?.response_status
-  if (typeof row.status_label === 'string' || typeof row.status_label === 'number') {
-    return row.status_label
-  }
+  if (typeof row.status_label === 'string' || typeof row.status_label === 'number') return row.status_label
   if (typeof row.response_status === 'number') return row.response_status
   if (typeof metadataStatus === 'string' || typeof metadataStatus === 'number') return metadataStatus
   return 'connection error'
+}
+
+function riskTrend(rows: TrafficRequest[]) {
+  const buckets = new Map<string, number[]>()
+  rows.forEach((row) => {
+    const key = new Date(row.timestamp).toLocaleDateString()
+    buckets.set(key, [...(buckets.get(key) ?? []), risk(row)])
+  })
+  return Array.from(buckets.entries()).map(([name, values]) => ({ name, value: Math.round(values.reduce((sum, value) => sum + value, 0) / values.length) })).reverse()
+}
+
+function topRiskyEndpoints(rows: TrafficRequest[]) {
+  const scores = new Map<string, number>()
+  rows.forEach((row) => scores.set(row.path, Math.max(scores.get(row.path) ?? 0, risk(row))))
+  return Array.from(scores.entries()).map(([name, value]) => ({ name: truncate(name, 18), value: Math.round(value) })).sort((a, b) => b.value - a.value)
+}
+
+function normalVsSuspicious(rows: TrafficRequest[]) {
+  return [
+    { name: 'normal', value: rows.filter((row) => risk(row) < 30).length },
+    { name: 'suspicious', value: rows.filter((row) => risk(row) >= 30).length },
+  ]
+}
+
+function modelVsRule(rows: TrafficRequest[]) {
+  const model = rows.filter((row) => isRecord(row.metadata?.ml_prediction)).length
+  const rule = rows.filter((row) => Array.isArray(row.metadata?.detection_categories) && row.metadata?.detection_categories.length).length
+  return [{ name: 'model', value: model }, { name: 'rules', value: rule }]
+}
+
+function groupCount<T extends Record<string, unknown>>(rows: T[], key: keyof T) {
+  const counts = new Map<string, number>()
+  rows.forEach((row) => {
+    const value = String(row[key] ?? 'unknown')
+    counts.set(value, (counts.get(value) ?? 0) + 1)
+  })
+  return Array.from(counts.entries()).map(([name, value]) => ({ name: truncate(name, 18), value })).sort((a, b) => b.value - a.value)
+}
+
+function useModelMetricMap(model?: ModelArtifact) {
+  const metrics = useQuery({ queryKey: ['model-metrics', model?.id, 'active'], queryFn: () => api.modelMetrics(model?.id ?? ''), enabled: Boolean(model?.id) })
+  return Object.fromEntries((metrics.data?.items ?? []).map((item) => [item.metric_name, item.metric_value]))
+}
+
+function inferredStages(chain: AttackChain) {
+  const fallback = ['reconnaissance', 'failed login/brute force', 'injection attempt', 'XSS', 'SQLi', 'blocking action']
+  const metadataStages = Array.isArray(chain.metadata?.stages) ? chain.metadata?.stages : fallback
+  return metadataStages.map((stage, index) => ({ stage: String(stage), evidence_count: index + 1, confidence: chain.confidence }))
+}
+
+function safeSettings(rows: SystemSetting[]) {
+  const allowed = new Set(['ml_enabled', 'rule_weight', 'behavior_weight', 'ml_weight', 'normal_request_risk_cap', 'ml_attack_probability_threshold', 'response_mode', 'block_enabled', 'block_threshold', 'temporary_block_minutes', 'critical_override', 'dashboard_refresh_seconds', 'dashboard_page_size', 'dashboard_show_low_risk', 'dashboard_theme'])
+  return rows.filter((row) => allowed.has(row.key) && !isSecretSetting(row))
+}
+
+function settingValue(rows: SystemSetting[] | undefined, key: string) {
+  return rows?.find((row) => row.key === key)?.value
+}
+
+function severityForRisk(value: number) {
+  if (value >= 80) return 'critical'
+  if (value >= 60) return 'high'
+  if (value >= 30) return 'medium'
+  return 'low'
 }
 
 function severityTone(value: string): 'neutral' | 'good' | 'warn' | 'bad' | 'info' {
@@ -1065,28 +1286,70 @@ function severityTone(value: string): 'neutral' | 'good' | 'warn' | 'bad' | 'inf
   return 'neutral'
 }
 
+function normalizeCategory(value: string) {
+  const normalized = value.toLowerCase().replace(/[\s-]+/g, '_')
+  if (normalized.includes('sql')) return 'sql_injection'
+  if (normalized.includes('xss')) return 'xss'
+  if (normalized.includes('brute') || normalized.includes('login')) return 'brute_force'
+  if (normalized.includes('path') || normalized.includes('traversal')) return 'path_traversal'
+  if (normalized.includes('command')) return 'command_injection'
+  if (normalized.includes('ssrf')) return 'ssrf'
+  if (normalized.includes('recon')) return 'recon'
+  return categories.includes(normalized) ? normalized : 'normal'
+}
+
+function dateInRange(value: string, fromDate: string, toDate: string) {
+  const date = ymd(new Date(value))
+  if (fromDate && date < fromDate) return false
+  if (toDate && date > toDate) return false
+  return true
+}
+
+function contains(value: string, search: string) {
+  return value.toLowerCase().includes(search.toLowerCase())
+}
+
+function ymd(date: Date) {
+  return date.toISOString().slice(0, 10)
+}
+
+function short(value: string) {
+  return value.length > 14 ? `${value.slice(0, 12)}...` : value
+}
+
+function truncate(value: string, length: number) {
+  return value.length > length ? `${value.slice(0, length)}...` : value
+}
+
+function formatTime(value: string) {
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return value
+  return date.toLocaleString()
+}
+
+function formatMetric(value: unknown) {
+  return typeof value === 'number' ? value.toFixed(3) : 'unavailable'
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function isSecretSetting(row: SystemSetting) {
+  const key = row.key.toLowerCase()
+  return ['password', 'token', 'secret', 'cookie', 'jwt', 'url'].some((part) => key.includes(part))
+}
+
 function safeJson(data: unknown) {
   return JSON.stringify(
     data,
     (key, value) => {
       const lowered = key.toLowerCase()
-      if (['password', 'token', 'cookie', 'authorization', 'api_key', 'jwt', 'card', 'secret', 'request_body', 'response_body'].some((part) => lowered.includes(part))) {
-        return '[REDACTED]'
-      }
+      if (['password', 'token', 'cookie', 'authorization', 'api_key', 'jwt', 'card', 'secret', 'request_body', 'response_body'].some((part) => lowered.includes(part))) return '[REDACTED]'
       return value
     },
     2,
   )
-}
-
-function maskSetting(row: SystemSetting) {
-  if (isSecretSetting(row)) return '[REDACTED]'
-  return row.value
-}
-
-function isSecretSetting(row: SystemSetting) {
-  const key = row.key.toLowerCase()
-  return ['password', 'token', 'secret', 'cookie', 'jwt'].some((part) => key.includes(part))
 }
 
 export default App

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, time, timedelta
 from typing import Any, Optional
 from uuid import UUID
 
@@ -118,10 +118,20 @@ RULE_STATE: dict[str, bool] = {rule.rule_id: rule.enabled for rule in default_ru
 DEFAULT_SETTINGS: dict[str, tuple[str, str, str]] = {
     "response_mode": ("monitor_only", "enum", "Response mode"),
     "block_enabled": ("false", "bool", "Enable automatic blocking"),
+    "ml_enabled": ("true", "bool", "Enable ML-assisted classification"),
+    "rule_weight": ("40", "float", "Rule detection weight"),
+    "behavior_weight": ("30", "float", "Behavior detection weight"),
+    "ml_weight": ("30", "float", "ML prediction weight"),
+    "normal_request_risk_cap": ("25", "float", "Maximum request risk for normal traffic"),
+    "ml_attack_probability_threshold": ("0.65", "probability", "ML attack probability threshold"),
     "auto_block_threshold": ("80", "float", "Risk score required before automatic blocking"),
     "block_threshold": ("80", "float", "Risk score required before blocking"),
     "critical_override": ("true", "bool", "Allow critical detections to override threshold"),
     "temporary_block_minutes": ("30", "int", "Temporary block duration"),
+    "dashboard_refresh_seconds": ("10", "int", "Dashboard auto refresh interval"),
+    "dashboard_page_size": ("100", "int", "Default live table page size"),
+    "dashboard_show_low_risk": ("true", "bool", "Show low-risk normal traffic"),
+    "dashboard_theme": ("dark", "theme", "Dashboard theme"),
     "risk_low_threshold": ("29", "int", "Low risk threshold"),
     "risk_medium_threshold": ("59", "int", "Medium risk threshold"),
     "risk_high_threshold": ("79", "int", "High risk threshold"),
@@ -181,6 +191,14 @@ async def list_requests(
     offset: int = Query(0, ge=0),
     method: Optional[str] = None,
     session: Optional[str] = None,
+    source: Optional[str] = None,
+    path_search: Optional[str] = None,
+    decision: Optional[str] = None,
+    category: Optional[str] = None,
+    min_risk: Optional[float] = None,
+    max_risk: Optional[float] = None,
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
     origin: Optional[str] = None,
     sort: str = "-timestamp",
     db: AsyncSession = Depends(get_db),
@@ -190,7 +208,29 @@ async def list_requests(
     if method:
         filters.append(HttpRequest.method == method.upper())
     if session:
-        filters.append(HttpRequest.session_id == session)
+        filters.append(HttpRequest.session_id.ilike(f"%{session}%"))
+    if source:
+        filters.append(HttpRequest.source_ip_fingerprint.ilike(f"%{source}%"))
+    if path_search:
+        filters.append(HttpRequest.path.ilike(f"%{path_search}%"))
+    if decision:
+        normalized = decision.lower()
+        if normalized == "blocked":
+            filters.append(HttpRequest.is_blocked.is_(True))
+        elif normalized == "allowed":
+            filters.append(HttpRequest.is_blocked.is_(False))
+    if category:
+        filters.append(HttpRequest.extra_metadata["category"].as_string().ilike(f"%{category}%"))
+    if min_risk is not None:
+        filters.append(HttpRequest.risk_score >= min_risk)
+    if max_risk is not None:
+        filters.append(HttpRequest.risk_score <= max_risk)
+    start = _parse_date_start(date_from)
+    end = _parse_date_end(date_to)
+    if start:
+        filters.append(HttpRequest.timestamp >= start)
+    if end:
+        filters.append(HttpRequest.timestamp <= end)
     if origin:
         if origin == "demo_seed":
             filters.append(HttpRequest.extra_metadata["demo"].as_boolean().is_(True))
@@ -227,6 +267,10 @@ async def list_alerts(
     offset: int = Query(0, ge=0),
     status_filter: Optional[str] = Query(None, alias="status"),
     severity: Optional[str] = None,
+    category: Optional[str] = None,
+    search: Optional[str] = None,
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
     sort: str = "-timestamp",
     db: AsyncSession = Depends(get_db),
 ) -> Page:
@@ -236,6 +280,16 @@ async def list_alerts(
         filters.append(Alert.status == _alert_status(status_filter))
     if severity:
         filters.append(Alert.severity == _alert_severity(severity))
+    if category:
+        filters.append(Alert.alert_type.ilike(f"%{category}%"))
+    if search:
+        filters.append(Alert.summary.ilike(f"%{search}%"))
+    start = _parse_date_start(date_from)
+    end = _parse_date_end(date_to)
+    if start:
+        filters.append(Alert.timestamp >= start)
+    if end:
+        filters.append(Alert.timestamp <= end)
     return await _page(db, Alert, _safe_alert, filters, sort, limit, offset)
 
 
@@ -356,10 +410,24 @@ async def list_attack_chains(
     limit: int = Query(50, ge=1, le=500),
     offset: int = Query(0, ge=0),
     status_filter: Optional[str] = Query(None, alias="status"),
+    severity: Optional[str] = None,
+    source: Optional[str] = None,
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
     sort: str = "-last_seen",
     db: AsyncSession = Depends(get_db),
 ) -> Page:
     filters = [AttackChain.status == status_filter] if status_filter else []
+    if severity:
+        filters.append(AttackChain.severity == severity)
+    if source:
+        filters.append(AttackChain.source_entity_fingerprint.ilike(f"%{source}%"))
+    start = _parse_date_start(date_from)
+    end = _parse_date_end(date_to)
+    if start:
+        filters.append(AttackChain.last_seen >= start)
+    if end:
+        filters.append(AttackChain.last_seen <= end)
     return await _page(db, AttackChain, _safe_chain, filters, sort, limit, offset)
 
 
@@ -689,10 +757,28 @@ def _safe_feedback_comment(value: Optional[str]) -> Optional[str]:
 async def response_actions(
     limit: int = Query(50, ge=1, le=500),
     offset: int = Query(0, ge=0),
+    action_type: Optional[str] = None,
+    status: Optional[str] = None,
+    entity: Optional[str] = None,
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
     db: AsyncSession = Depends(get_db),
 ) -> Page:
+    filters = []
+    if action_type:
+        filters.append(ResponseActionLog.action_type == action_type)
+    if status:
+        filters.append(ResponseActionLog.status.ilike(f"%{status}%"))
+    if entity:
+        filters.append(ResponseActionLog.entity_fingerprint.ilike(f"%{entity}%"))
+    start = _parse_date_start(date_from)
+    end = _parse_date_end(date_to)
+    if start:
+        filters.append(ResponseActionLog.timestamp >= start)
+    if end:
+        filters.append(ResponseActionLog.timestamp <= end)
     return await _page(
-        db, ResponseActionLog, _safe_response_action, [], "-timestamp", limit, offset
+        db, ResponseActionLog, _safe_response_action, filters, "-timestamp", limit, offset
     )
 
 
@@ -701,9 +787,20 @@ async def audit_logs(
     limit: int = Query(50, ge=1, le=500),
     offset: int = Query(0, ge=0),
     action_type: Optional[str] = None,
+    status: Optional[str] = None,
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
     db: AsyncSession = Depends(get_db),
 ) -> Page:
     filters = [AuditLog.action_type == action_type] if action_type else []
+    if status:
+        filters.append(AuditLog.status.ilike(f"%{status}%"))
+    start = _parse_date_start(date_from)
+    end = _parse_date_end(date_to)
+    if start:
+        filters.append(AuditLog.timestamp >= start)
+    if end:
+        filters.append(AuditLog.timestamp <= end)
     return await _page(db, AuditLog, _safe_audit, filters, "-timestamp", limit, offset)
 
 
@@ -1082,6 +1179,15 @@ def _validate_setting_value(key: str, value: str) -> None:
         raise HTTPException(status_code=400, detail={"error": "expected_boolean"})
     if value_type == "enum" and key == "response_mode" and value not in RESPONSE_MODES:
         raise HTTPException(status_code=400, detail={"error": "invalid_response_mode"})
+    if value_type == "theme" and value not in {"dark", "system"}:
+        raise HTTPException(status_code=400, detail={"error": "invalid_theme"})
+    if value_type == "probability":
+        try:
+            parsed_probability = float(value)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail={"error": "expected_number"}) from exc
+        if parsed_probability < 0 or parsed_probability > 1:
+            raise HTTPException(status_code=400, detail={"error": "expected_0_to_1"})
     if value_type == "int":
         try:
             parsed = int(value)
@@ -1096,6 +1202,24 @@ def _validate_setting_value(key: str, value: str) -> None:
             raise HTTPException(status_code=400, detail={"error": "expected_number"}) from exc
         if parsed_float < 0 or parsed_float > 100:
             raise HTTPException(status_code=400, detail={"error": "expected_0_to_100"})
+
+
+def _parse_date_start(value: Optional[str]) -> Optional[datetime]:
+    if not value:
+        return None
+    try:
+        return datetime.combine(datetime.fromisoformat(value).date(), time.min)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail={"error": "invalid_date_from"}) from exc
+
+
+def _parse_date_end(value: Optional[str]) -> Optional[datetime]:
+    if not value:
+        return None
+    try:
+        return datetime.combine(datetime.fromisoformat(value).date(), time.min) + timedelta(days=1)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail={"error": "invalid_date_to"}) from exc
 
 
 def _alert_status(value: str) -> AlertStatus:

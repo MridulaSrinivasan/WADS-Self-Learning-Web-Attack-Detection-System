@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
@@ -64,6 +64,7 @@ def auth_headers(role: str = "admin") -> dict[str, str]:
 @pytest.mark.asyncio
 async def test_dashboard_and_traffic_filtering(api_client, api_session):
     """Dashboard and traffic APIs expose safe paginated data."""
+    now = datetime.utcnow()
     request = HttpRequest(
         session_id="session",
         method="POST",
@@ -71,9 +72,24 @@ async def test_dashboard_and_traffic_filtering(api_client, api_session):
         url="http://target/login?password=secret",
         source_ip_fingerprint="src",
         user_agent_fingerprint="ua",
+        risk_score=72,
+        is_blocked=True,
         extra_metadata={"request_body": "secret", "safe": "ok", "record_origin": "live"},
+        timestamp=now,
     )
-    api_session.add(request)
+    older_request = HttpRequest(
+        session_id="older-session",
+        method="GET",
+        path="/public",
+        url="http://target/public",
+        source_ip_fingerprint="older-src",
+        user_agent_fingerprint="older-ua",
+        risk_score=5,
+        is_blocked=False,
+        extra_metadata={"record_origin": "live"},
+        timestamp=now - timedelta(days=2),
+    )
+    api_session.add_all([request, older_request])
     await api_session.flush()
     api_session.add(
         HttpResponse(
@@ -89,11 +105,30 @@ async def test_dashboard_and_traffic_filtering(api_client, api_session):
     summary = api_client.get("/api/v1/dashboard/summary")
     traffic = api_client.get("/api/v1/traffic/requests?method=POST")
     live_traffic = api_client.get("/api/v1/traffic/requests?origin=live")
+    filtered = api_client.get(
+        "/api/v1/traffic/requests",
+        params={
+            "date_from": now.date().isoformat(),
+            "date_to": now.date().isoformat(),
+            "source": "src",
+            "path_search": "login",
+            "decision": "blocked",
+            "min_risk": 60,
+        },
+    )
+    history = api_client.get(
+        "/api/v1/traffic/requests",
+        params={"date_to": (now - timedelta(days=1)).date().isoformat()},
+    )
     responses = api_client.get("/api/v1/traffic/responses?status_code=401")
 
     assert summary.status_code == 200
     assert traffic.json()["total"] == 1
-    assert live_traffic.json()["total"] == 1
+    assert live_traffic.json()["total"] == 2
+    assert filtered.json()["total"] == 1
+    assert filtered.json()["items"][0]["path"] == "/login"
+    assert history.json()["total"] == 1
+    assert history.json()["items"][0]["path"] == "/public"
     assert traffic.json()["items"][0]["response_status"] == 401
     assert traffic.json()["items"][0]["record_origin"] == "live"
     assert "request_body" not in traffic.json()["items"][0]["metadata"]
@@ -254,6 +289,12 @@ async def test_chain_detail_rules_models_and_settings(api_client, api_session):
         headers=auth_headers("admin"),
     )
     reset = api_client.post("/api/v1/settings/reset-defaults", headers=auth_headers("admin"))
+    settings = api_client.get("/api/v1/settings")
+    ml_setting = api_client.put(
+        "/api/v1/settings/ml_attack_probability_threshold",
+        json={"value": "0.7"},
+        headers=auth_headers("admin"),
+    )
 
     assert chain_response.status_code == 200
     assert rules.status_code == 200
@@ -261,6 +302,9 @@ async def test_chain_detail_rules_models_and_settings(api_client, api_session):
     assert setting.json()["key"] == "response_mode"
     assert invalid.status_code == 400
     assert reset.json()["status"] == "reset"
+    setting_keys = {row["key"] for row in settings.json()["items"]}
+    assert {"ml_enabled", "rule_weight", "dashboard_refresh_seconds"} <= setting_keys
+    assert ml_setting.json()["value"] == "0.7"
 
 
 def test_websocket_heartbeat_and_malformed(api_client):
