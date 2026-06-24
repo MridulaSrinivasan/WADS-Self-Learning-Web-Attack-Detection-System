@@ -138,7 +138,12 @@ class DefensiveResponseService:
                     blocked_at=datetime.utcnow(),
                     expires_at=expires_at,
                     is_active=True,
-                    extra_metadata={"path": context.path, "risk_score": context.risk_score},
+                    extra_metadata={
+                        "path": context.path,
+                        "risk_score": context.risk_score,
+                        "response_mode": selected_mode.value,
+                        "default_mode": self.default_mode.value,
+                    },
                 )
             )
         elif selected_mode == ResponseMode.UNBLOCK:

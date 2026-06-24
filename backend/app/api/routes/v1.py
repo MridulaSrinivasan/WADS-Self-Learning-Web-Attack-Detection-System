@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from datetime import datetime, time, timedelta
+from datetime import datetime, time, timedelta, timezone
 from typing import Any, Optional
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket
 from pydantic import BaseModel, Field
-from sqlalchemy import asc, desc, func, select
+from sqlalchemy import asc, desc, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -193,6 +193,7 @@ async def list_requests(
     session: Optional[str] = None,
     source: Optional[str] = None,
     path_search: Optional[str] = None,
+    status_code: Optional[int] = None,
     decision: Optional[str] = None,
     category: Optional[str] = None,
     min_risk: Optional[float] = None,
@@ -213,6 +214,13 @@ async def list_requests(
         filters.append(HttpRequest.source_ip_fingerprint.ilike(f"%{source}%"))
     if path_search:
         filters.append(HttpRequest.path.ilike(f"%{path_search}%"))
+    if status_code is not None:
+        filters.append(
+            or_(
+                HttpRequest.extra_metadata["response_status"].as_integer() == status_code,
+                HttpRequest.responses.any(HttpResponse.status_code == status_code),
+            )
+        )
     if decision:
         normalized = decision.lower()
         if normalized == "blocked":
@@ -872,14 +880,14 @@ async def health_v1() -> dict[str, Any]:
     return {
         "status": "healthy",
         "version": settings.app_version,
-        "timestamp": datetime.utcnow().isoformat(),
+        "timestamp": _iso_utc(datetime.utcnow()),
     }
 
 
 @router.get("/ready")
 async def ready_v1(db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
     await db.execute(select(1))
-    return {"ready": True, "database_ready": True, "timestamp": datetime.utcnow().isoformat()}
+    return {"ready": True, "database_ready": True, "timestamp": _iso_utc(datetime.utcnow())}
 
 
 @router.websocket("/ws")
@@ -981,7 +989,7 @@ def _safe_request(row: HttpRequest) -> dict[str, Any]:
         "session_risk_score": metadata.get("session_risk_score", 0.0),
         "entity_risk_score": metadata.get("entity_risk_score", 0.0),
         "is_blocked": row.is_blocked,
-        "timestamp": row.timestamp.isoformat(),
+        "timestamp": _iso_utc(row.timestamp),
         "metadata": metadata,
     }
 
@@ -991,7 +999,7 @@ def _safe_response(row: HttpResponse) -> dict[str, Any]:
         "id": str(row.id),
         "request_id": str(row.request_id),
         "status_code": row.status_code,
-        "timestamp": row.timestamp.isoformat(),
+        "timestamp": _iso_utc(row.timestamp),
         "metadata": _safe_metadata(row.extra_metadata),
     }
 
@@ -1007,7 +1015,7 @@ def _safe_alert(row: Alert) -> dict[str, Any]:
         "summary": row.summary,
         "details": _safe_metadata(row.details),
         "analyst_notes": row.analyst_notes,
-        "timestamp": row.timestamp.isoformat(),
+        "timestamp": _iso_utc(row.timestamp),
     }
 
 
@@ -1020,8 +1028,8 @@ def _safe_session(row: SessionProfile) -> dict[str, Any]:
         "anomaly_score": row.anomaly_score,
         "risk_score": row.risk_score,
         "is_blocked": row.is_blocked,
-        "first_seen": row.first_seen.isoformat(),
-        "last_seen": row.last_seen.isoformat(),
+        "first_seen": _iso_utc(row.first_seen),
+        "last_seen": _iso_utc(row.last_seen),
     }
 
 
@@ -1033,8 +1041,8 @@ def _safe_entity(row: EntityRisk) -> dict[str, Any]:
         "risk_score": row.risk_score,
         "is_whitelisted": row.is_whitelisted,
         "is_blacklisted": row.is_blacklisted,
-        "first_seen": row.first_seen.isoformat(),
-        "last_seen": row.last_seen.isoformat(),
+        "first_seen": _iso_utc(row.first_seen),
+        "last_seen": _iso_utc(row.last_seen),
     }
 
 
@@ -1047,8 +1055,8 @@ def _safe_chain(row: AttackChain) -> dict[str, Any]:
         "risk_score": row.risk_score,
         "confidence": row.confidence,
         "severity": row.severity,
-        "first_seen": row.first_seen.isoformat(),
-        "last_seen": row.last_seen.isoformat(),
+        "first_seen": _iso_utc(row.first_seen),
+        "last_seen": _iso_utc(row.last_seen),
         "metadata": _safe_metadata(row.extra_metadata),
     }
 
@@ -1058,8 +1066,8 @@ def _safe_stage(row: AttackChainStage) -> dict[str, Any]:
         "id": str(row.id),
         "stage": row.stage,
         "stage_number": row.stage_number,
-        "first_detected": row.first_detected.isoformat(),
-        "last_detected": row.last_detected.isoformat(),
+        "first_detected": _iso_utc(row.first_detected),
+        "last_detected": _iso_utc(row.last_detected),
         "evidence_count": row.evidence_count,
         "confidence": row.confidence,
         "metadata": _safe_metadata(row.extra_metadata),
@@ -1072,8 +1080,8 @@ def _safe_block(row: BlockedEntity) -> dict[str, Any]:
         "entity_fingerprint": row.entity_fingerprint,
         "entity_type": row.entity_type,
         "reason": row.reason,
-        "blocked_at": row.blocked_at.isoformat(),
-        "expires_at": row.expires_at.isoformat() if row.expires_at else None,
+        "blocked_at": _iso_utc(row.blocked_at),
+        "expires_at": _iso_utc(row.expires_at) if row.expires_at else None,
         "is_active": row.is_active,
     }
 
@@ -1087,8 +1095,8 @@ def _safe_model(row: ModelArtifact) -> dict[str, Any]:
         "status": row.status.value,
         "is_active": row.is_active,
         "metadata_path": row.metadata_path,
-        "created_at": row.created_at.isoformat(),
-        "training_date": row.created_at.isoformat(),
+        "created_at": _iso_utc(row.created_at),
+        "training_date": _iso_utc(row.created_at),
         "dataset": (row.extra_metadata or {}).get("dataset_name"),
         "metadata": _safe_metadata(row.extra_metadata),
     }
@@ -1102,7 +1110,7 @@ def _safe_metric(row: ModelMetric) -> dict[str, Any]:
         "metric_value": row.metric_value,
         "metric_type": row.metric_type,
         "dataset_size": row.dataset_size,
-        "recorded_at": row.recorded_at.isoformat(),
+        "recorded_at": _iso_utc(row.recorded_at),
     }
 
 
@@ -1115,7 +1123,7 @@ def _safe_training_run(row: TrainingRun) -> dict[str, Any]:
         "training_duration_seconds": row.training_duration_seconds,
         "status": row.status,
         "metrics": row.metrics,
-        "created_at": row.created_at.isoformat(),
+        "created_at": _iso_utc(row.created_at),
     }
 
 
@@ -1128,7 +1136,7 @@ def _safe_response_action(row: ResponseActionLog) -> dict[str, Any]:
         "status": row.status,
         "reason": row.reason,
         "details": _safe_metadata(row.details),
-        "timestamp": row.timestamp.isoformat(),
+        "timestamp": _iso_utc(row.timestamp),
     }
 
 
@@ -1141,7 +1149,7 @@ def _safe_audit(row: AuditLog) -> dict[str, Any]:
         "actor": row.actor,
         "status": row.status,
         "details": _safe_metadata(row.details),
-        "timestamp": row.timestamp.isoformat(),
+        "timestamp": _iso_utc(row.timestamp),
     }
 
 
@@ -1208,6 +1216,8 @@ def _parse_date_start(value: Optional[str]) -> Optional[datetime]:
     if not value:
         return None
     try:
+        if "T" in value:
+            return _parse_datetime_utc(value)
         return datetime.combine(datetime.fromisoformat(value).date(), time.min)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail={"error": "invalid_date_from"}) from exc
@@ -1217,9 +1227,26 @@ def _parse_date_end(value: Optional[str]) -> Optional[datetime]:
     if not value:
         return None
     try:
+        if "T" in value:
+            return _parse_datetime_utc(value)
         return datetime.combine(datetime.fromisoformat(value).date(), time.min) + timedelta(days=1)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail={"error": "invalid_date_to"}) from exc
+
+
+def _parse_datetime_utc(value: str) -> datetime:
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        return parsed
+    return parsed.astimezone(timezone.utc).replace(tzinfo=None)
+
+
+def _iso_utc(value: datetime) -> str:
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    else:
+        value = value.astimezone(timezone.utc)
+    return value.isoformat().replace("+00:00", "Z")
 
 
 def _alert_status(value: str) -> AlertStatus:

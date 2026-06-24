@@ -22,7 +22,8 @@ for (const removedPage of ['Overview', 'Sessions & Risk', 'Detection Rules', 'Sy
   assert.doesNotMatch(app, new RegExp(`label: '${removedPage}'`), `${removedPage} should not be a sidebar page`)
 }
 
-assert.match(app, /date_from: today/, 'Live Monitor should request current-day traffic only')
+assert.match(app, /localDayUtcRange/, 'Live Monitor should request current-day traffic only')
+assert.match(app, /formatDateTimeLocal/, 'Dashboard timestamps should use the shared local time formatter')
 assert.match(app, /function HistoryPage/, 'History page should exist separately from Live Monitor')
 assert.match(app, /Path\/query/, 'Live Monitor filters should include path search')
 assert.match(app, /function SettingsPage/, 'Settings page should load and save backend values')

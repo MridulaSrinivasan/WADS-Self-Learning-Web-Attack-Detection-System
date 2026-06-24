@@ -3,6 +3,7 @@
 import gzip
 import pytest
 import zlib
+from datetime import datetime, timedelta
 from unittest.mock import AsyncMock, patch, MagicMock
 import httpx
 from sqlalchemy import select
@@ -14,6 +15,7 @@ from app.models import (
     Alert,
     AttackChain,
     AttackChainStage,
+    BlockedEntity,
     EntityRisk,
     HttpRequest,
     HttpResponse,
@@ -730,6 +732,84 @@ class TestProxyHandler:
         assert response.status_code == 403
         assert action.action_type.value == "TEMP_BLOCK_SOURCE"
         mock_forward.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_active_temporary_source_block_blocks_subsequent_normal_request(
+        self, settings, db_session
+    ):
+        """An existing active source block returns safe 403 before forwarding."""
+        handler = ProxyHandler(settings, db_session)
+        source_fp = handler.fingerprint_service.fingerprint_ip("203.0.113.90")
+        db_session.add(
+            BlockedEntity(
+                entity_fingerprint=source_fp,
+                entity_type="SOURCE",
+                reason="live detection policy evaluation",
+                blocked_at=datetime.utcnow(),
+                expires_at=datetime.utcnow() + timedelta(minutes=30),
+                is_active=True,
+                extra_metadata={"response_mode": "temporary_source_fingerprint_block"},
+            )
+        )
+        await db_session.commit()
+
+        with patch.object(handler, "_forward_request") as mock_forward:
+            status, body, _, metadata = await handler.proxy_request(
+                "GET",
+                "/api/products",
+                {"User-Agent": "Test"},
+                None,
+                "203.0.113.90",
+                "Test",
+            )
+
+        request = (await db_session.execute(select(HttpRequest))).scalars().one()
+        response = (await db_session.execute(select(HttpResponse))).scalars().one()
+
+        assert status == 403
+        assert b"active temporary block" in body
+        assert metadata["decision"] == "blocked"
+        assert metadata["forwarded"] is False
+        assert metadata["block_entity_type"] == "SOURCE"
+        assert request.is_blocked is True
+        assert request.extra_metadata["block_reason"] == "live detection policy evaluation"
+        assert response.status_code == 403
+        mock_forward.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_expired_temporary_block_does_not_block_request(self, settings, db_session):
+        """Expired blocks are deactivated and normal requests can be forwarded."""
+        handler = ProxyHandler(settings, db_session)
+        source_fp = handler.fingerprint_service.fingerprint_ip("203.0.113.91")
+        db_session.add(
+            BlockedEntity(
+                entity_fingerprint=source_fp,
+                entity_type="SOURCE",
+                reason="expired test",
+                blocked_at=datetime.utcnow() - timedelta(hours=1),
+                expires_at=datetime.utcnow() - timedelta(minutes=1),
+                is_active=True,
+                extra_metadata={"response_mode": "temporary_source_fingerprint_block"},
+            )
+        )
+        await db_session.commit()
+
+        with patch.object(handler, "_forward_request") as mock_forward:
+            mock_forward.return_value = (200, b'{"ok":true}', {"Content-Type": "application/json"})
+            status, _, _, metadata = await handler.proxy_request(
+                "GET",
+                "/api/products",
+                {"User-Agent": "Test"},
+                None,
+                "203.0.113.91",
+                "Test",
+            )
+
+        block = (await db_session.execute(select(BlockedEntity))).scalars().one()
+        assert status == 200
+        assert metadata["decision"] == "allowed"
+        assert block.is_active is False
+        mock_forward.assert_called_once()
 
     @pytest.mark.asyncio
     async def test_proxy_strict_critical_override_blocks_below_threshold(

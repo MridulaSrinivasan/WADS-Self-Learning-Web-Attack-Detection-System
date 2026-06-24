@@ -105,6 +105,7 @@ async def test_dashboard_and_traffic_filtering(api_client, api_session):
     summary = api_client.get("/api/v1/dashboard/summary")
     traffic = api_client.get("/api/v1/traffic/requests?method=POST")
     live_traffic = api_client.get("/api/v1/traffic/requests?origin=live")
+    status_filtered = api_client.get("/api/v1/traffic/requests?status_code=401")
     filtered = api_client.get(
         "/api/v1/traffic/requests",
         params={
@@ -125,12 +126,14 @@ async def test_dashboard_and_traffic_filtering(api_client, api_session):
     assert summary.status_code == 200
     assert traffic.json()["total"] == 1
     assert live_traffic.json()["total"] == 2
+    assert status_filtered.json()["total"] == 1
     assert filtered.json()["total"] == 1
     assert filtered.json()["items"][0]["path"] == "/login"
     assert history.json()["total"] == 1
     assert history.json()["items"][0]["path"] == "/public"
     assert traffic.json()["items"][0]["response_status"] == 401
     assert traffic.json()["items"][0]["record_origin"] == "live"
+    assert traffic.json()["items"][0]["timestamp"].endswith("Z")
     assert "request_body" not in traffic.json()["items"][0]["metadata"]
     assert "password=secret" not in traffic.json()["items"][0]["url"]
     assert responses.json()["items"][0]["status_code"] == 401

@@ -21,7 +21,14 @@ from app.correlation import AttackChainCorrelator, CorrelationInput
 from app.detection.behavior import BehaviorSnapshot, BehaviorTracker
 from app.detection.features import STATIC_ASSET_EXTENSIONS, build_normalized_features
 from app.detection.service import DetectionService
-from app.models import Alert, EntityRisk, ResponseActionLog, SecurityEvent, SystemSetting
+from app.models import (
+    Alert,
+    BlockedEntity,
+    EntityRisk,
+    ResponseActionLog,
+    SecurityEvent,
+    SystemSetting,
+)
 from app.ml.feature_schema import from_live_request
 from app.ml.inference import ModelInferenceService
 from app.ml.registry import FileModelRegistry
@@ -396,6 +403,73 @@ class ProxyHandler:
 
             await self.session.commit()
             decision: ResponseDecision | None = None
+            active_block = None
+            if isinstance(self.session, AsyncSession):
+                active_block = await self._active_block_for_request(
+                    path=safe_path,
+                    source_fingerprint=ip_fp,
+                    session_fingerprint=session_fp,
+                )
+            if isinstance(active_block, BlockedEntity):
+                status_code = 403
+                response_body = json.dumps(
+                    {
+                        "error": "blocked",
+                        "request_id": str(request_id),
+                        "decision": "blocked",
+                        "reason": "active temporary block",
+                        "block_expires_at": (
+                            active_block.expires_at.isoformat() if active_block.expires_at else None
+                        ),
+                    }
+                ).encode("utf-8")
+                response_headers_dict = {"content-type": "application/json"}
+                request_metadata.update(
+                    {
+                        "decision_reason": "active temporary block",
+                        "block_reason": active_block.reason,
+                        "block_entity_type": active_block.entity_type,
+                        "block_expires_at": (
+                            active_block.expires_at.isoformat() if active_block.expires_at else None
+                        ),
+                        "response_mode": (
+                            (active_block.extra_metadata or {}).get("response_mode")
+                            or (active_block.extra_metadata or {}).get("mode")
+                            or "temporary_block"
+                        ),
+                    }
+                )
+                duration = time.time() - start_time
+                await self._persist_final_response(
+                    request_id=request_id,
+                    status_code=status_code,
+                    response_body=response_body,
+                    response_headers_dict=response_headers_dict,
+                    request_metadata=request_metadata,
+                    decision="blocked",
+                    duration_ms=duration * 1000,
+                    http_request=http_request,
+                )
+                await websocket_manager.broadcast(
+                    "traffic_created",
+                    {
+                        "request_id": str(request_id),
+                        "session_id": session_fp,
+                        "path": safe_path,
+                        "method": method,
+                        "status_code": status_code,
+                        "decision": "blocked",
+                    },
+                )
+                return (
+                    status_code,
+                    response_body,
+                    self._get_binary_safe_response_headers(
+                        response_headers_dict, remove_encoding=False
+                    ),
+                    request_metadata,
+                )
+
             if isinstance(self.session, AsyncSession):
                 decision = await self._run_live_security_pipeline(
                     request_id=request_id,
@@ -411,6 +485,16 @@ class ProxyHandler:
 
             if decision is not None and decision.action_taken:
                 status_code = 403
+                request_metadata.update(
+                    {
+                        "block_reason": decision.reason,
+                        "block_entity_type": decision.entity_type,
+                        "block_expires_at": (
+                            decision.expires_at.isoformat() if decision.expires_at else None
+                        ),
+                        "response_mode": decision.mode.value,
+                    }
+                )
                 response_body = json.dumps(
                     {
                         "error": "blocked",
@@ -533,6 +617,43 @@ class ProxyHandler:
             self._get_binary_safe_response_headers(response_headers_dict, remove_encoding=False),
             request_metadata,
         )
+
+    async def _active_block_for_request(
+        self,
+        *,
+        path: str,
+        source_fingerprint: str,
+        session_fingerprint: str,
+    ) -> BlockedEntity | None:
+        """Return an active block for this request and expire stale blocks first."""
+        policy = DefensiveResponseService(self.session)
+        await policy.expire_blocks()
+        context = ResponseContext(
+            session_fingerprint=session_fingerprint,
+            source_fingerprint=source_fingerprint,
+            path=path,
+            risk_score=0.0,
+            reason="active temporary block lookup",
+        )
+        if policy._must_not_block(context, source_fingerprint):
+            return None
+        if await policy.is_allow_listed(source_fingerprint) or await policy.is_allow_listed(
+            session_fingerprint
+        ):
+            return None
+        now = datetime.utcnow()
+        stmt = (
+            select(BlockedEntity)
+            .where(
+                BlockedEntity.entity_fingerprint.in_([source_fingerprint, session_fingerprint]),
+                BlockedEntity.is_active.is_(True),
+                ((BlockedEntity.expires_at.is_(None)) | (BlockedEntity.expires_at > now)),
+            )
+            .order_by(BlockedEntity.blocked_at.desc())
+            .limit(1)
+        )
+        block = (await self.session.execute(stmt)).scalars().first()
+        return block if isinstance(block, BlockedEntity) else None
 
     def _derive_session_fingerprint(self, ip_fp: str, ua_fp: str) -> str:
         """Legacy method for backward compatibility."""
@@ -727,6 +848,7 @@ class ProxyHandler:
                 "entity_risk_score": entity_risk,
                 "risk_components": risk.components,
                 "detection_categories": [finding.category for finding in findings],
+                "category": findings[0].category if findings else "normal",
             }
         )
 

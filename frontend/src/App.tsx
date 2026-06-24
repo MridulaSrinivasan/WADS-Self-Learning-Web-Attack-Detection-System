@@ -44,6 +44,7 @@ import {
 } from 'recharts'
 import { DataTable, type Column } from './components/DataTable'
 import { Badge, Drawer, EmptyState, ErrorState, LoadingSkeleton, MethodBadge, RiskBadge, Section, Spinner, StatusBadge } from './components/ui'
+import { formatDateTimeLocal, formatTimezoneLabel, localDateInputValue, localDayUtcRange, parseUtcTimestamp } from './dateTime.js'
 import { useDashboardSocket } from './hooks/useWebSocket'
 import { requestRiskDisplay } from './riskDisplay.js'
 import { api } from './services/api'
@@ -240,7 +241,7 @@ function TopBar({
         </button>
         <div className="mr-auto min-w-0">
           <div className="text-sm font-semibold text-zinc-100">Security Operations Console</div>
-          <div className="text-xs text-zinc-500">{now.toLocaleString()}</div>
+          <div className="text-xs text-zinc-500">{formatDateTimeLocal(now)} ({formatTimezoneLabel(now)})</div>
         </div>
         <StatusPill icon={<Server className="h-3 w-3" />} label="Backend" value={backendStatus} good={backendStatus === 'healthy'} />
         <StatusPill icon={socketStatus === 'connected' ? <Wifi className="h-3 w-3" /> : <WifiOff className="h-3 w-3" />} label="Socket" value={socketStatus} good={socketStatus === 'connected'} />
@@ -317,7 +318,19 @@ function AlertsPage() {
   const [filters, setFilters] = useState(defaultAlertFilters)
   const [selected, setSelected] = useState<Alert | null>(null)
   const client = useQueryClient()
-  const query = useMemo(() => ({ limit: 100, sort: '-timestamp', status: filters.status, severity: filters.severity }), [filters])
+  const query = useMemo(
+    () => ({
+      limit: 100,
+      sort: '-timestamp',
+      status: filters.status,
+      severity: filters.severity,
+      category: filters.category,
+      search: filters.search,
+      date_from: filters.fromDate,
+      date_to: filters.toDate,
+    }),
+    [filters],
+  )
   const alerts = useQuery({ queryKey: ['alerts', query], queryFn: () => api.alerts(query), refetchInterval: 15000 })
   const action = useMutation({
     mutationFn: ({ id, name }: { id: string; name: string }) => api.alertAction(id, name, { notes: `Updated from SOC dashboard at ${new Date().toISOString()}` }),
@@ -564,15 +577,16 @@ function defaultResponseFilters(): ResponseFilters {
 }
 
 function liveQuery(filters: LiveFilters) {
-  const today = ymd(new Date())
+  const { startUtc, endUtc } = localDayUtcRange()
   return {
     limit: filters.pageSize,
     sort: '-timestamp',
-    date_from: today,
-    date_to: today,
+    date_from: startUtc,
+    date_to: endUtc,
     method: filters.method,
     decision: filters.decision,
     category: filters.category,
+    status_code: /^\d{3}$/.test(filters.status) ? Number(filters.status) : undefined,
     min_risk: filters.severity === 'critical' ? 80 : filters.severity === 'high' ? 60 : filters.severity === 'medium' ? 30 : undefined,
     source: filters.source,
     path_search: filters.search,
@@ -589,6 +603,7 @@ function historyQuery(filters: HistoryFilters) {
     method: filters.method,
     decision: filters.decision,
     category: filters.category,
+    status_code: /^\d{3}$/.test(filters.status) ? Number(filters.status) : undefined,
     source: filters.source,
     path_search: filters.search,
   }
@@ -619,7 +634,7 @@ function TrafficFilterPanel<T extends LiveFilters | HistoryFilters>({ filters, o
 function AlertFilterPanel({ filters, onChange }: { filters: AlertFilters; onChange: (value: AlertFilters) => void }) {
   return (
     <div className="mb-4 grid gap-2 rounded border border-white/10 bg-white/[0.025] p-3 md:grid-cols-2 xl:grid-cols-6">
-      <Select label="Status" value={filters.status} onChange={(status) => onChange({ ...filters, status })} options={['', 'open', 'investigating', 'resolved']} />
+      <Select label="Status" value={filters.status} onChange={(status) => onChange({ ...filters, status })} options={['', 'open', 'acknowledged', 'resolved']} />
       <Select label="Severity" value={filters.severity} onChange={(severity) => onChange({ ...filters, severity })} options={['', ...severities]} />
       <Select label="Category" value={filters.category} onChange={(category) => onChange({ ...filters, category })} options={['', ...categories]} />
       <Input label="From" type="date" value={filters.fromDate} onChange={(fromDate) => onChange({ ...filters, fromDate })} />
@@ -1118,7 +1133,7 @@ function DetailObject({ data }: { data: unknown }) {
 function applyTrafficFilters<T extends LiveFilters | HistoryFilters>(rows: TrafficRequest[], filters: T, todayOnly: boolean) {
   const today = ymd(new Date())
   return rows.filter((row) => {
-    const date = new Date(row.timestamp)
+    const date = parseUtcTimestamp(row.timestamp)
     const rowDate = ymd(date)
     if (todayOnly && rowDate !== today) return false
     if (!todayOnly && rowDate >= today && !(filters as HistoryFilters).fromDate) return false
@@ -1217,7 +1232,7 @@ function trafficStatus(row: TrafficRequest): string | number {
 function riskTrend(rows: TrafficRequest[]) {
   const buckets = new Map<string, number[]>()
   rows.forEach((row) => {
-    const key = new Date(row.timestamp).toLocaleDateString()
+    const key = parseUtcTimestamp(row.timestamp).toLocaleDateString()
     buckets.set(key, [...(buckets.get(key) ?? []), risk(row)])
   })
   return Array.from(buckets.entries()).map(([name, values]) => ({ name, value: Math.round(values.reduce((sum, value) => sum + value, 0) / values.length) })).reverse()
@@ -1299,7 +1314,7 @@ function normalizeCategory(value: string) {
 }
 
 function dateInRange(value: string, fromDate: string, toDate: string) {
-  const date = ymd(new Date(value))
+  const date = ymd(parseUtcTimestamp(value))
   if (fromDate && date < fromDate) return false
   if (toDate && date > toDate) return false
   return true
@@ -1310,7 +1325,7 @@ function contains(value: string, search: string) {
 }
 
 function ymd(date: Date) {
-  return date.toISOString().slice(0, 10)
+  return localDateInputValue(date)
 }
 
 function short(value: string) {
@@ -1322,9 +1337,7 @@ function truncate(value: string, length: number) {
 }
 
 function formatTime(value: string) {
-  const date = new Date(value)
-  if (Number.isNaN(date.getTime())) return value
-  return date.toLocaleString()
+  return formatDateTimeLocal(value)
 }
 
 function formatMetric(value: unknown) {
